@@ -4,11 +4,14 @@ if (typeof importScripts === 'function') {
 }
 
 const {
+  CUSTOM_GROUP_KEY_PREFIX,
+  GROUP_SELECTION_REQUIRED,
+  RECENTLY_CLOSED_RESULT_TYPE,
   MAX_GROUP_RULE_CONDITION_COUNT,
+  findCustomGroupsByTitle,
   buildGroupRuleIdentity,
   buildResolvedGroupTitleMapFromGroupInfos,
   countConditionTreeConditions,
-  doesRuleMatchTab,
   getDomainKey,
   getHostnameKey,
   getResolvedGroupInfoFromNormalizedSettings,
@@ -34,6 +37,8 @@ const COMMAND_BADGE_SUCCESS_COLOR = '#15803d';
 const COMMAND_BADGE_ERROR_COLOR = '#b91c1c';
 
 let commandBadgeClearTimer = null;
+let settingsWriteQueue = Promise.resolve();
+const windowGroupingTasks = new Map();
 
 const TRACKING_QUERY_PARAMS = new Set([
   'utm_source',
@@ -46,18 +51,28 @@ const TRACKING_QUERY_PARAMS = new Set([
 ]);
 
 function normalizeUrlForDuplicate(url) {
+  const rawUrl = String(url || '');
   try {
-    const parsedUrl = new URL(url);
+    const parsedUrl = new URL(rawUrl);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return rawUrl;
+    }
 
-    TRACKING_QUERY_PARAMS.forEach((paramName) => {
-      // 只移除明确的追踪参数，避免把业务查询参数误当成重复依据。
-      parsedUrl.searchParams.delete(paramName);
-    });
-
-    return parsedUrl.toString();
+    if (parsedUrl.search) {
+      const parts = parsedUrl.search.slice(1).split('&');
+      const remaining = parts.filter((part) => {
+        // 追踪参数名都是 ASCII。只解码键名里的 ASCII 转义，保留文件名等业务参数的原始字节。
+        const name = part.split('=', 1)[0].replace(/%[0-7][0-9a-f]/gi, decodeURIComponent);
+        return !TRACKING_QUERY_PARAMS.has(name);
+      });
+      if (remaining.length !== parts.length) {
+        parsedUrl.search = remaining.length ? `?${remaining.join('&')}` : '';
+      }
+    }
+    return parsedUrl.href;
   } catch (error) {
     // 异常网址不能安全规范化，保留原值可以避免把内部页面错误合并。
-    return String(url || '');
+    return rawUrl;
   }
 }
 
@@ -66,57 +81,13 @@ function getGroupColor(index) {
   return GROUP_COLORS[index % GROUP_COLORS.length];
 }
 
-/**
- * 使用已归一化配置解析分组阈值，批量路径必须复用该入口以避免重复处理全部规则。
- * @param {Array<Object>} groupTabs 同一最终分组内的标签页。
- * @param {Object} normalizedSettings 已归一化的插件配置。
- * @param {string} resolvedGroupKey 调用方已知的最终分组键，传入后可避免重复解析首个标签。
- * @returns {number} 当前分组采用的建组阈值。
- */
-function resolveGroupThresholdFromNormalizedSettings(groupTabs, normalizedSettings, resolvedGroupKey = '') {
-  const safeGroupTabs = Array.isArray(groupTabs) ? groupTabs : [];
-  const groupKey = resolvedGroupKey || (safeGroupTabs.length > 0
-    ? getResolvedGroupInfoFromNormalizedSettings(safeGroupTabs[0], normalizedSettings).groupKey
-    : '');
-
-  if (!groupKey) {
-    return normalizedSettings.minTabsPerGroup;
-  }
-
-  for (const rule of normalizedSettings.groupRules) {
-    if (rule.targetGroupKey !== groupKey) {
-      continue;
-    }
-
-    if (!Number.isInteger(rule.minTabsPerGroup) || rule.minTabsPerGroup < 1) {
-      continue;
-    }
-
-    if (safeGroupTabs.some((tab) => doesRuleMatchTab(rule, tab))) {
-      // 同一最终分组可能混合命中规则和未命中规则的标签，不能只看首个标签是否命中规则。
-      return rule.minTabsPerGroup;
-    }
-  }
-
-  return normalizedSettings.minTabsPerGroup;
-}
-
-/**
- * 使用已归一化配置判断同组标签是否达到建组阈值。
- * @param {Array<Object>} groupTabs 同一最终分组内的标签页。
- * @param {Object} normalizedSettings 已归一化的插件配置。
- * @param {string} resolvedGroupKey 调用方已知的最终分组键。
- * @returns {boolean} 是否应创建 Chrome 原生分组。
- */
-function shouldCreateNativeGroupForTabsFromNormalizedSettings(groupTabs, normalizedSettings, resolvedGroupKey = '') {
-  const safeGroupTabs = Array.isArray(groupTabs) ? groupTabs : [];
-  const threshold = resolveGroupThresholdFromNormalizedSettings(
-    safeGroupTabs,
-    normalizedSettings,
-    resolvedGroupKey
+function shouldCreateNativeGroup(groupInfos, normalizedSettings) {
+  // 多条规则可把不同标签归入同一组。只有实际决定过归属的规则，才能按优先顺序覆盖阈值。
+  const appliedRuleIds = new Set(groupInfos.map((info) => info.ruleId));
+  const override = normalizedSettings.groupRules.find((rule) =>
+    rule.minTabsPerGroup !== null && appliedRuleIds.has(rule.id)
   );
-
-  return safeGroupTabs.length >= threshold;
+  return groupInfos.length >= (override?.minTabsPerGroup ?? normalizedSettings.minTabsPerGroup);
 }
 
 function isPriorityGroup(settings, groupKey) {
@@ -179,24 +150,21 @@ function buildCurrentGroupOrderMapFromNormalizedSettings(tabs, normalizedSetting
 }
 
 function buildGroupableDomainSetFromNormalizedSettings(tabs, normalizedSettings, resolvedGroupInfoMap = null) {
-  const domainTabs = new Map();
+  const groups = new Map();
 
   (Array.isArray(tabs) ? tabs : []).forEach((tab) => {
     if (tab.pinned || typeof tab.id !== 'number') {
       return;
     }
 
-    const groupKey = getResolvedGroupInfoFromMap(tab, normalizedSettings, resolvedGroupInfoMap).groupKey;
-    const groupTabs = domainTabs.get(groupKey) || [];
-    groupTabs.push(tab);
-    domainTabs.set(groupKey, groupTabs);
+    const info = getResolvedGroupInfoFromMap(tab, normalizedSettings, resolvedGroupInfoMap);
+    const groupInfos = groups.get(info.groupKey) || [];
+    groupInfos.push(info);
+    groups.set(info.groupKey, groupInfos);
   });
 
-  return new Set(Array.from(domainTabs.entries())
-    .filter(([groupKey, groupTabs]) => {
-      // 排序阶段必须复用真实建组阈值，否则单标签主域名会被当成分组插到原生分组之前。
-      return shouldCreateNativeGroupForTabsFromNormalizedSettings(groupTabs, normalizedSettings, groupKey);
-    })
+  return new Set(Array.from(groups)
+    .filter(([, infos]) => shouldCreateNativeGroup(infos, normalizedSettings))
     .map(([groupKey]) => groupKey));
 }
 
@@ -283,12 +251,16 @@ async function queryCurrentWindowTabs() {
   return chrome.tabs.query({ currentWindow: true });
 }
 
-async function queryWindowTabs(windowId) {
+async function queryWindowTabs(windowId, groupId) {
   if (!Number.isInteger(windowId)) {
     throw new Error('目标窗口无效');
   }
 
-  return chrome.tabs.query({ windowId });
+  return chrome.tabs.query(groupId === undefined ? { windowId } : { windowId, groupId });
+}
+
+function queryTargetWindowTabs(windowId) {
+  return Number.isInteger(windowId) ? queryWindowTabs(windowId) : queryCurrentWindowTabs();
 }
 
 function getWindowIdFromTabs(tabs) {
@@ -299,113 +271,75 @@ function getWindowIdFromTabs(tabs) {
   return activeTab ? activeTab.windowId : fallbackTab ? fallbackTab.windowId : null;
 }
 
-function buildRecentlyClosedTabSnapshot(tab, options) {
-  const safeTab = tab || {};
-  const sessionId = String(options && options.sessionId ? options.sessionId : '').trim();
-
+function getClosedTabEntry(session, windowTabIndex) {
+  const fromWindow = Number.isInteger(windowTabIndex);
+  const tab = fromWindow ? session.window?.tabs?.[windowTabIndex] : session.tab;
+  if (!tab) {
+    return null;
+  }
+  // 窗口内的结果使用窗口会话编号恢复，位置区分同一窗口里网址也相同的标签。
+  const windowSessionId = fromWindow ? session.window.sessionId : '';
+  const sessionId = String(windowSessionId || tab.sessionId || session.sessionId || '').trim();
   if (!sessionId) {
     return null;
   }
-
-  const url = safeTab.url || '';
-  const groupInfo = options.groupInfo
-    || getResolvedGroupInfoFromNormalizedSettings(safeTab, options.settings);
-
   return {
-    resultType: 'recentlyClosed',
-    sessionId,
-    id: `closed-${sessionId}-${options.sourceIndex}`,
-    title: safeTab.title || '未命名标签',
-    url,
-    groupKey: groupInfo.groupKey,
-    groupTitle: groupInfo.title,
-    closedAt: options.closedAt,
-    isCurrentWindow: false,
-    windowLabel: options.windowLabel || '最近关闭',
-    restoreScope: options.restoreScope || 'tab',
-    index: options.sourceIndex
+    tab, sessionId, windowTabIndex,
+    id: fromWindow ? `closed-window-${sessionId}-${windowTabIndex}` : `closed-tab-${sessionId}`,
+    closedAt: (Number(session.lastModified) || 0) * 1000,
+    windowTabCount: fromWindow ? session.window.tabs.length : 0
   };
 }
 
-function buildRecentlyClosedTabSnapshotsFromNormalizedSettings(recentlyClosedSessions, normalizedSettings) {
-  const snapshots = [];
-  const snapshotGroupInfos = [];
-
-  for (const session of Array.isArray(recentlyClosedSessions) ? recentlyClosedSessions : []) {
-    if (snapshots.length >= RECENTLY_CLOSED_SEARCH_LIMIT) {
+function buildRecentlyClosedTabSnapshotsFromNormalizedSettings(recentlyClosedSessions, normalizedSettings, selectedResult) {
+  const sessions = Array.isArray(recentlyClosedSessions) ? recentlyClosedSessions : [];
+  const entries = [];
+  for (const session of sessions) {
+    if (entries.length >= RECENTLY_CLOSED_SEARCH_LIMIT) {
       break;
     }
-
-    const closedAt = Number(session.lastModified) || 0;
-    const tabSessionId = session.tab && session.tab.sessionId ? session.tab.sessionId : '';
-    const windowSessionId = session.window && session.window.sessionId ? session.window.sessionId : '';
-    const fallbackSessionId = session.sessionId || '';
-
-    if (session.tab) {
-      const sessionId = tabSessionId || fallbackSessionId;
-
-      if (!sessionId) {
-        continue;
-      }
-
-      const groupInfo = getResolvedGroupInfoFromNormalizedSettings(session.tab, normalizedSettings);
-      const snapshot = buildRecentlyClosedTabSnapshot(session.tab, {
-        closedAt,
-        // Chrome 把可恢复编号放在 tab/window 上，兼容兜底只用于非标准或旧数据结构。
-        sessionId,
-        groupInfo,
-        settings: normalizedSettings,
-        windowLabel: '最近关闭标签',
-        restoreScope: 'tab',
-        sourceIndex: snapshots.length
-      });
-
-      if (snapshot) {
-        snapshots.push(snapshot);
-        snapshotGroupInfos.push(groupInfo);
-      }
-
-      continue;
-    }
-
-    const windowTabs = session.window && Array.isArray(session.window.tabs) ? session.window.tabs : [];
-
-    for (const tab of windowTabs) {
-      if (snapshots.length >= RECENTLY_CLOSED_SEARCH_LIMIT) {
-        break;
-      }
-
-      const sessionId = windowSessionId || tab.sessionId || fallbackSessionId;
-
-      if (!sessionId) {
-        continue;
-      }
-
-      const groupInfo = getResolvedGroupInfoFromNormalizedSettings(tab, normalizedSettings);
-      const snapshot = buildRecentlyClosedTabSnapshot(tab, {
-        closedAt,
-        // 关闭窗口里的单个结果恢复时会恢复整个窗口，这是 Chrome sessionId 的原生粒度。
-        sessionId,
-        groupInfo,
-        settings: normalizedSettings,
-        windowLabel: `最近关闭窗口（${windowTabs.length} 个标签）`,
-        restoreScope: 'window',
-        sourceIndex: snapshots.length
-      });
-
-      if (snapshot) {
-        snapshots.push(snapshot);
-        snapshotGroupInfos.push(groupInfo);
+    const windowTabs = Array.isArray(session.window?.tabs) ? session.window.tabs : [];
+    const count = session.tab ? 1 : windowTabs.length;
+    for (let i = 0; i < count && entries.length < RECENTLY_CLOSED_SEARCH_LIMIT; i += 1) {
+      const entry = getClosedTabEntry(session, session.tab ? undefined : i);
+      if (entry) {
+        entries.push(entry);
       }
     }
   }
 
-  const titleMap = buildResolvedGroupTitleMapFromGroupInfos(snapshotGroupInfos, normalizedSettings);
+  if (entries.length === RECENTLY_CLOSED_SEARCH_LIMIT && selectedResult
+    && !entries.some((entry) => entry.id === selectedResult.id)) {
+    // 刚关闭的大窗口可能占满缓存，只按原会话位置查找选中的页面，不必展开所有窗口。
+    for (const session of sessions) {
+      const entry = getClosedTabEntry(session, selectedResult.windowTabIndex);
+      if (entry && entry.id === selectedResult.id) {
+        entries[entries.length - 1] = entry;
+        break;
+      }
+    }
+  }
 
-  return snapshots.map((snapshot) => Object.assign({}, snapshot, {
-    // 最近关闭结果也必须使用批量标题映射，避免同一分组在搜索池内出现两种显示名。
-    groupTitle: titleMap.get(snapshot.groupKey) || snapshot.groupTitle || snapshot.groupKey
-  }));
+  const infos = entries.map((entry) => getResolvedGroupInfoFromNormalizedSettings(entry.tab, normalizedSettings));
+  const titles = buildResolvedGroupTitleMapFromGroupInfos(infos, normalizedSettings);
+  return entries.map((entry, index) => {
+    const info = infos[index];
+    return {
+      resultType: RECENTLY_CLOSED_RESULT_TYPE,
+      id: entry.id,
+      sessionId: entry.sessionId,
+      windowTabIndex: entry.windowTabIndex,
+      title: entry.tab.title || '未命名标签',
+      url: entry.tab.url || '',
+      groupKey: info.groupKey,
+      groupTitle: titles.get(info.groupKey) || info.title || info.groupKey,
+      closedAt: entry.closedAt,
+      isCurrentWindow: false,
+      windowLabel: entry.windowTabCount ? `最近关闭窗口（${entry.windowTabCount} 个标签）` : '最近关闭标签',
+      restoreScope: entry.windowTabCount ? 'window' : 'tab',
+      index
+    };
+  });
 }
 
 function chooseDuplicateKeepTab(tabs) {
@@ -435,7 +369,7 @@ function isBulkCloseProtectedTab(tab) {
   );
 }
 
-function buildDuplicateGroups(tabs) {
+function buildDuplicateGroups(tabs, scannedKeepers) {
   const normalizedUrlMap = new Map();
 
   tabs.forEach((tab) => {
@@ -458,7 +392,15 @@ function buildDuplicateGroups(tabs) {
 
     const originalUrlSet = new Set(groupTabs.map((tab) => tab.url || ''));
     const reason = originalUrlSet.size === 1 ? '完整网址重复' : '忽略追踪参数后重复';
-    const keepTab = chooseDuplicateKeepTab(groupTabs);
+    const scannedId = scannedKeepers?.get(normalizedUrl);
+    // 新扫描只选网址稳定的保留页。旧确认消息没有保留页编号，仍按原顺序选择并复核。
+    const keeperCandidates = scannedKeepers ? groupTabs : groupTabs.filter((tab) => !tab.pendingUrl);
+    const keepTab = Number.isInteger(scannedId)
+      ? groupTabs.find((tab) => tab.id === scannedId)
+      : chooseDuplicateKeepTab(keeperCandidates);
+    if (!keepTab || keepTab.pendingUrl) {
+      return;
+    }
     const closeTabs = groupTabs
       .filter((tab) => tab.id !== keepTab.id && !isBulkCloseProtectedTab(tab))
       .sort((left, right) => left.index - right.index);
@@ -484,9 +426,9 @@ function buildDuplicateGroups(tabs) {
   return duplicateGroups;
 }
 
-async function getDuplicateOverview() {
+async function getDuplicateOverview(windowId) {
   // 顶部重复提示会直接引导用户点“智能去重”，必须和去重扫描保持当前窗口口径。
-  const tabs = await queryCurrentWindowTabs();
+  const tabs = await queryTargetWindowTabs(windowId);
   const duplicateCount = buildDuplicateGroups(tabs).reduce((total, group) => {
     return total + group.closeCount;
   }, 0);
@@ -496,9 +438,9 @@ async function getDuplicateOverview() {
   };
 }
 
-async function getRecentlyClosedState() {
+async function getRecentlyClosedState(selectedResult) {
   const [recentlyClosedSessions, stored] = await Promise.all([
-    chrome.sessions.getRecentlyClosed({ maxResults: RECENTLY_CLOSED_SESSION_LIMIT }).catch(() => []),
+    chrome.sessions.getRecentlyClosed({ maxResults: RECENTLY_CLOSED_SESSION_LIMIT }),
     chrome.storage.local.get([STORAGE_KEYS.settings])
   ]);
   const settings = normalizeSettings(stored[STORAGE_KEYS.settings]);
@@ -506,14 +448,15 @@ async function getRecentlyClosedState() {
   return {
     recentlyClosedTabs: buildRecentlyClosedTabSnapshotsFromNormalizedSettings(
       recentlyClosedSessions,
-      settings
+      settings,
+      selectedResult
     )
   };
 }
 
-async function getManagementState() {
+async function getManagementState(windowId) {
   const [tabs, stored] = await Promise.all([
-    queryCurrentWindowTabs(),
+    queryTargetWindowTabs(windowId),
     chrome.storage.local.get([STORAGE_KEYS.settings])
   ]);
   const settings = normalizeSettings(stored[STORAGE_KEYS.settings]);
@@ -524,9 +467,70 @@ async function getManagementState() {
   };
 }
 
-async function organizeTabs() {
-  const tabs = await queryCurrentWindowTabs();
-  const stored = await chrome.storage.local.get([STORAGE_KEYS.settings]);
+function findStationaryTabIds(sortedTabs) {
+  // 在目标顺序中保留原位置递增的最长子序列，这些标签可以靠其他标签的移动自然就位。
+  const tails = [];
+  const previousIds = new Map();
+  for (const tab of sortedTabs) {
+    let low = 0;
+    let high = tails.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (tails[mid].index < tab.index) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    previousIds.set(tab.id, tails[low - 1]?.id);
+    tails[low] = tab;
+  }
+
+  const stationaryIds = new Set();
+  for (let id = tails.at(-1)?.id; id !== undefined; id = previousIds.get(id)) {
+    stationaryIds.add(id);
+  }
+  return stationaryIds;
+}
+
+function runWindowGrouping(windowId, operation) {
+  const previous = windowGroupingTasks.get(windowId) || Promise.resolve();
+  const task = previous.then(operation, operation);
+  windowGroupingTasks.set(windowId, task);
+  return task.finally(() => {
+    if (windowGroupingTasks.get(windowId) === task) {
+      windowGroupingTasks.delete(windowId);
+    }
+  });
+}
+
+async function organizeTabs(targetWindowId) {
+  const windowId = Number.isInteger(targetWindowId) ? targetWindowId : (await chrome.windows.getCurrent()).id;
+  return runWindowGrouping(windowId, () => organizeWindowTabs(windowId));
+}
+
+async function getPreviousTabIndex(placedIds, windowId) {
+  const previousId = placedIds.at(-1);
+  if (previousId === undefined) {
+    return -1;
+  }
+  const previous = await chrome.tabs.get(previousId).catch(() => null);
+  if (previous?.windowId === windowId) {
+    return previous.index;
+  }
+  // 前一页可能被关闭或拖走，从原窗口中找到仍在场的最近一页。
+  const tabs = await queryWindowTabs(windowId);
+  const positions = new Map(tabs.map((tab) => [tab.id, tab.index]));
+  while (placedIds.length && !positions.has(placedIds.at(-1))) {
+    placedIds.pop();
+  }
+  return positions.get(placedIds.at(-1)) ?? -1;
+}
+
+async function organizeWindowTabs(windowId) {
+  const [tabs, stored] = await Promise.all([
+    queryWindowTabs(windowId), chrome.storage.local.get([STORAGE_KEYS.settings])
+  ]);
   const settings = normalizeSettings(stored[STORAGE_KEYS.settings]);
   const result = { movedCount: 0, unchangedCount: 0, failedMoveCount: 0 };
 
@@ -534,43 +538,40 @@ async function organizeTabs() {
     return Object.assign(result, { groupCount: 0, updatedGroupCount: 0, ungroupedTabCount: 0, failedGroupCount: 0 });
   }
 
-  const windowId = getWindowIdFromTabs(tabs);
   const sortedTabs = buildOrganizedTabsFromNormalizedSettings(tabs, settings);
-  let currentTabIds = [...tabs].sort((left, right) => left.index - right.index).map((tab) => tab.id);
+  const stationaryIds = findStationaryTabIds(sortedTabs);
+  const placedIds = [];
 
-  for (let index = 0; index < sortedTabs.length; index += 1) {
-    const tab = sortedTabs[index];
-
-    if (currentTabIds[index] === tab.id) {
-      result.unchangedCount += 1;
-      continue;
-    }
-
-    const currentIndex = currentTabIds.indexOf(tab.id);
-    if (currentIndex < 0) {
-      result.failedMoveCount += 1;
+  for (const tab of sortedTabs) {
+    if (stationaryIds.has(tab.id)) {
+      placedIds.push(tab.id);
       continue;
     }
 
     try {
-      const movedTab = await chrome.tabs.move(tab.id, { index });
-
-      if (movedTab.index !== index || movedTab.windowId !== windowId) {
-        throw new Error('标签未移动到目标位置');
+      const previousIndex = await getPreviousTabIndex(placedIds, windowId);
+      const live = await chrome.tabs.get(tab.id);
+      if (live.windowId !== windowId) {
+        result.failedMoveCount += 1;
+        continue;
       }
-
-      // 前一次移动会改变后续标签的位置，不能再用最初快照的 index 判断是否需要移动。
-      currentTabIds.splice(currentIndex, 1);
-      currentTabIds.splice(index, 0, tab.id);
-      result.movedCount += 1;
+      const index = live.index < previousIndex ? previousIndex : previousIndex + 1;
+      if (live.index !== index) {
+        const movedTab = await chrome.tabs.move(tab.id, { index });
+        if (movedTab.index !== index || movedTab.windowId !== windowId) {
+          throw new Error('标签未移动到目标位置');
+        }
+        result.movedCount += 1;
+      }
+      placedIds.push(tab.id);
     } catch (error) {
       result.failedMoveCount += 1;
-      // 拖动或关闭可能令移动失败，重新读取原窗口后继续，避免沿用失效的位置。
-      currentTabIds = (await queryWindowTabs(windowId))
-        .sort((left, right) => left.index - right.index).map((item) => item.id);
+      // 计划中的移动失败后，后面的标签须按实时位置判断是否仍需移动。
+      stationaryIds.clear();
     }
   }
 
+  result.unchangedCount = tabs.length - result.movedCount - result.failedMoveCount;
   const currentTabs = result.movedCount > 0 || result.failedMoveCount > 0
     ? await queryWindowTabs(windowId)
     : tabs;
@@ -584,10 +585,38 @@ async function organizeTabs() {
   });
 }
 
+async function readCurrentGroupMembers(plannedTabs, groupKey, normalizedSettings) {
+  const { windowId, groupId } = plannedTabs[0];
+  const plannedIds = new Set(plannedTabs.map((tab) => tab.id));
+  const inOneNativeGroup = groupId >= 0 && plannedTabs.every((tab) => tab.groupId === groupId);
+  let currentTabs = await queryWindowTabs(windowId, inOneNativeGroup ? groupId : undefined);
+  if (inOneNativeGroup) {
+    const currentIds = new Set(currentTabs.map((tab) => tab.id));
+    if (plannedTabs.some((tab) => !currentIds.has(tab.id))) {
+      // 退出原生组的标签可能仍在本窗口，也可能已被拖走。只有前者能参与本次调整。
+      currentTabs = await queryWindowTabs(windowId);
+    }
+  }
+
+  const members = new Map();
+  for (const tab of currentTabs) {
+    if (!tab.pinned && plannedIds.has(tab.id)) {
+      const info = getResolvedGroupInfoFromNormalizedSettings(tab, normalizedSettings);
+      if (info.groupKey === groupKey) {
+        members.set(tab, info);
+      }
+    }
+  }
+  const tabs = Array.from(members.keys());
+  const groupedTabs = tabs.filter((tab) => tab.groupId >= 0);
+  const existingId = groupedTabs[0]?.groupId;
+  const canReuse = existingId !== undefined && groupedTabs.every((tab) => tab.groupId === existingId)
+    && currentTabs.every((tab) => tab.groupId !== existingId || members.has(tab));
+  return { tabs, infos: Array.from(members.values()), groupedTabs, reusableGroupId: canReuse ? existingId : undefined };
+}
+
 async function reconcileWindowGroupsFromTabs(tabs, normalizedSettings) {
   const groups = new Map();
-  const groupInfos = [];
-  const nativeGroupKeys = new Map();
 
   tabs.forEach((tab) => {
     if (tab.pinned || typeof tab.id !== 'number') {
@@ -596,91 +625,82 @@ async function reconcileWindowGroupsFromTabs(tabs, normalizedSettings) {
 
     const groupInfo = getResolvedGroupInfoFromNormalizedSettings(tab, normalizedSettings);
     const groupKey = groupInfo.groupKey;
-    groupInfos.push(groupInfo);
-    const groupTabs = groups.get(groupKey) || [];
-    groupTabs.push(tab);
-    groups.set(groupKey, groupTabs);
-
-    if (typeof tab.groupId === 'number' && tab.groupId >= 0) {
-      const groupKeys = nativeGroupKeys.get(tab.groupId) || new Set();
-      groupKeys.add(groupKey);
-      nativeGroupKeys.set(tab.groupId, groupKeys);
-    }
+    const group = groups.get(groupKey) || { tabs: [], infos: [] };
+    group.tabs.push(tab);
+    group.infos.push(groupInfo);
+    groups.set(groupKey, group);
   });
 
   let groupIndex = 0;
   let createdGroupCount = 0;
   let ungroupedTabCount = 0;
-  let updatedGroupCount = 0;
+  const updatedGroupIds = new Set();
   let failedGroupCount = 0;
-  const titleMap = buildResolvedGroupTitleMapFromGroupInfos(groupInfos, normalizedSettings);
+  const titleMap = buildResolvedGroupTitleMapFromGroupInfos(
+    Array.from(groups.values()).flatMap((group) => group.infos), normalizedSettings
+  );
 
-  for (const [groupKey, groupTabs] of groups.entries()) {
-    const tabIds = groupTabs.map((tab) => tab.id);
-
-    if (!shouldCreateNativeGroupForTabsFromNormalizedSettings(groupTabs, normalizedSettings, groupKey)) {
-      const groupedTabIds = groupTabs
-        .filter((tab) => typeof tab.groupId === 'number' && tab.groupId >= 0)
-        .map((tab) => tab.id);
-
-      if (groupedTabIds.length > 0) {
-        // 配置调高后，旧原生分组不再满足阈值，必须取消才能让当前页面状态和配置一致。
-        try {
-          await chrome.tabs.ungroup(groupedTabIds);
-          ungroupedTabCount += groupedTabIds.length;
-        } catch (error) {
-          failedGroupCount += 1;
-        }
-      }
-
+  for (const [groupKey, plan] of groups) {
+    if (!plan.tabs.some((tab) => tab.groupId >= 0) && !shouldCreateNativeGroup(plan.infos, normalizedSettings)) {
       continue;
     }
 
-    const existingGroupId = groupTabs[0].groupId;
-    const canReuseGroup = typeof existingGroupId === 'number'
-      && existingGroupId >= 0
-      && groupTabs.every((tab) => tab.groupId === existingGroupId)
-      && nativeGroupKeys.get(existingGroupId).size === 1;
-    let groupId = existingGroupId;
-    if (!canReuseGroup) {
-      try {
-        groupId = await chrome.tabs.group({ tabIds });
-        createdGroupCount += 1;
-      } catch (error) {
-        failedGroupCount += 1;
+    try {
+      const { tabs: groupTabs, infos, groupedTabs, reusableGroupId } = await readCurrentGroupMembers(
+        plan.tabs, groupKey, normalizedSettings
+      );
+      if (!shouldCreateNativeGroup(infos, normalizedSettings)) {
+        const groupedIds = groupedTabs.map((tab) => tab.id);
+        if (groupedIds.length > 0) {
+          await chrome.tabs.ungroup(groupedIds);
+          ungroupedTabCount += groupedIds.length;
+        }
         continue;
       }
-    }
 
-    const desiredGroup = {
-      title: titleMap.get(groupKey) || groupKey,
-      color: getGroupColor(groupIndex)
-    };
-    groupIndex += 1;
-    const existingGroup = canReuseGroup ? await chrome.tabGroups.get(groupId) : null;
-    if (!existingGroup || existingGroup.title !== desiredGroup.title || existingGroup.color !== desiredGroup.color) {
-      await chrome.tabGroups.update(groupId, desiredGroup);
-      if (canReuseGroup) {
-        updatedGroupCount += 1;
+      const windowId = plan.tabs[0].windowId;
+      let groupId = reusableGroupId;
+      if (groupId === undefined) {
+        const tabIds = groupTabs.map((tab) => tab.id);
+        groupId = await chrome.tabs.group({ tabIds, createProperties: { windowId } });
+        createdGroupCount += 1;
+      } else if (groupedTabs.length < groupTabs.length) {
+        // 后台页加入原组时保留折叠状态。若加入的是当前页，Chrome 会展开原组以显示它。
+        const tabIds = groupTabs.filter((tab) => tab.groupId !== groupId).map((tab) => tab.id);
+        await chrome.tabs.group({ groupId, tabIds });
+        updatedGroupIds.add(groupId);
       }
+
+      const desiredGroup = {
+        title: titleMap.get(groupKey) || groupKey,
+        color: getGroupColor(groupIndex)
+      };
+      groupIndex += 1;
+      const existingGroup = await chrome.tabGroups.get(groupId);
+      if (existingGroup.windowId !== windowId) {
+        continue;
+      }
+      if (existingGroup.title !== desiredGroup.title || existingGroup.color !== desiredGroup.color) {
+        await chrome.tabGroups.update(groupId, desiredGroup);
+        if (reusableGroupId !== undefined) {
+          updatedGroupIds.add(groupId);
+        }
+      }
+    } catch (error) {
+      failedGroupCount += 1;
     }
   }
 
   return {
     groupedCount: createdGroupCount,
     ungroupedTabCount,
-    updatedGroupCount,
+    updatedGroupCount: updatedGroupIds.size,
     failedGroupCount
   };
 }
 
 async function reconcileWindowGroupsFromNormalizedSettings(windowId, normalizedSettings) {
   const tabs = await queryWindowTabs(windowId);
-  return reconcileWindowGroupsFromTabs(tabs, normalizedSettings);
-}
-
-async function reconcileCurrentWindowGroupsFromNormalizedSettings(normalizedSettings) {
-  const tabs = await queryCurrentWindowTabs();
   return reconcileWindowGroupsFromTabs(tabs, normalizedSettings);
 }
 
@@ -705,27 +725,19 @@ function buildGroupSummariesFromNormalizedSettings(tabs, normalizedSettings) {
       groupKey,
       title: groupInfo.title,
       tabCount: 0,
-      tabIds: [],
-      tabs: [],
       groupInfos: [],
       starred: isPriorityGroup(normalizedSettings, groupKey),
       currentOrder: currentGroupOrderMap.get(groupKey) ?? Number.POSITIVE_INFINITY
     };
 
     summary.tabCount += 1;
-    summary.tabIds.push(tab.id);
-    summary.tabs.push(tab);
     summary.groupInfos.push(groupInfo);
     groupMap.set(groupKey, summary);
   });
 
   const groupSummaries = Array.from(groupMap.values()).filter((summary) => {
     // 优先分组列表只展示真实会创建原生分组的项，避免单标签主域名出现无意义星标入口。
-    return shouldCreateNativeGroupForTabsFromNormalizedSettings(
-      summary.tabs,
-      normalizedSettings,
-      summary.groupKey
-    );
+    return shouldCreateNativeGroup(summary.groupInfos, normalizedSettings);
   });
   const titleMap = buildResolvedGroupTitleMapFromGroupInfos(
     groupSummaries.flatMap((summary) => summary.groupInfos),
@@ -762,9 +774,7 @@ function buildGroupSummariesFromNormalizedSettings(tabs, normalizedSettings) {
 }
 
 async function scanDuplicateTabs(targetWindowId = null) {
-  const tabs = Number.isInteger(targetWindowId)
-    ? await queryWindowTabs(targetWindowId)
-    : await queryCurrentWindowTabs();
+  const tabs = await queryTargetWindowTabs(targetWindowId);
   const windowId = Number.isInteger(targetWindowId) ? targetWindowId : getWindowIdFromTabs(tabs);
 
   if (!Number.isInteger(windowId)) {
@@ -789,7 +799,7 @@ function normalizeSelectedDuplicateTargets(selectedGroups) {
 
     (Array.isArray(group.closeTabIds) ? group.closeTabIds : []).forEach((tabId) => {
       if (Number.isInteger(tabId) && !targetMap.has(tabId)) {
-        targetMap.set(tabId, { tabId, duplicateKey });
+        targetMap.set(tabId, { tabId, duplicateKey, keepTabId: group.keepTabId });
       }
     });
   });
@@ -813,7 +823,8 @@ async function closeSelectedDuplicateTabs(windowId, selectedGroups) {
   }
 
   const currentTabs = await queryWindowTabs(windowId);
-  const currentGroupMap = new Map(buildDuplicateGroups(currentTabs).map((group) => [
+  const scannedKeepers = new Map(targets.map((target) => [target.duplicateKey, target.keepTabId]));
+  const currentGroupMap = new Map(buildDuplicateGroups(currentTabs, scannedKeepers).map((group) => [
     group.duplicateKey,
     group
   ]));
@@ -957,24 +968,31 @@ function isFocusedActiveTab(tab, focusedWindow) {
   );
 }
 
-async function closeSearchResultTab(tabId) {
+async function closeSearchResultTab(tabId, expectedUrl) {
   if (!Number.isInteger(tabId)) {
     throw new Error('目标标签无效');
   }
 
-  let tab;
+  if (typeof expectedUrl !== 'string') {
+    throw new Error('请刷新搜索结果后再关闭标签');
+  }
 
+  const focusedWindow = await getLastFocusedWindowForCloseGuard();
+  let tab;
   try {
     tab = await chrome.tabs.get(tabId);
   } catch (error) {
     throw new Error('关闭失败，标签可能已经不存在');
   }
 
-  const focusedWindow = await getLastFocusedWindowForCloseGuard();
-
   if (!focusedWindow || typeof focusedWindow.id !== 'number') {
     // 无法确认当前活动页时必须拒绝关闭，因为活动标签可能就是用户正在操作的页面。
     throw new Error('该标签受保护，未关闭');
+  }
+
+  if (!expectedUrl || tab.pendingUrl || tab.url !== expectedUrl) {
+    // 搜索结果可能还指向上一个页面。把最新状态交回弹窗，等用户核对后再操作。
+    return { changedTab: tab };
   }
 
   if (tab.pinned || tab.audible || isFocusedActiveTab(tab, focusedWindow)) {
@@ -995,28 +1013,23 @@ async function closeSearchResultTab(tabId) {
 }
 
 async function togglePriorityGroup(groupKey) {
-  const stored = await chrome.storage.local.get([STORAGE_KEYS.settings]);
-  const settings = normalizeSettings(stored[STORAGE_KEYS.settings]);
-  const existingIndex = settings.priorityGroups.findIndex((group) => group.groupKey === groupKey);
   let starred = false;
-
-  if (existingIndex >= 0) {
-    settings.priorityGroups.splice(existingIndex, 1);
-    settings.priorityGroups = settings.priorityGroups.map((group, index) => Object.assign({}, group, {
-      // 取消星标后压紧顺序，避免再次上移下移时历史空洞影响用户看到的位置。
-      sortOrder: index
-    }));
-  } else {
-    settings.priorityGroups.push({
-      groupKey,
-      title: groupKey,
-      starredAt: Date.now(),
-      sortOrder: settings.priorityGroups.length
-    });
-    starred = true;
-  }
-
-  await chrome.storage.local.set({ [STORAGE_KEYS.settings]: settings });
+  const settings = await updateStoredSettings((current) => {
+    if (typeof groupKey === 'string' && groupKey.startsWith(CUSTOM_GROUP_KEY_PREFIX)
+      && !current.groupRules.some((rule) => rule.targetGroupKey === groupKey)) {
+      throw new Error('这个自定义分组已不存在');
+    }
+    const existingIndex = current.priorityGroups.findIndex((group) => group.groupKey === groupKey);
+    if (existingIndex >= 0) {
+      current.priorityGroups.splice(existingIndex, 1);
+    } else {
+      current.priorityGroups.push({
+        groupKey, title: groupKey, starredAt: Date.now(), sortOrder: current.priorityGroups.length
+      });
+      starred = true;
+    }
+    return current;
+  });
 
   return {
     groupKey,
@@ -1025,7 +1038,7 @@ async function togglePriorityGroup(groupKey) {
   };
 }
 
-async function movePriorityGroup(groupKey, direction) {
+async function movePriorityGroup(groupKey, direction, adjacentGroupKey) {
   let moved = false;
   let movedGroup = null;
   const settings = await updateStoredSettings((settings) => {
@@ -1036,10 +1049,13 @@ async function movePriorityGroup(groupKey, direction) {
     }
 
     movedGroup = settings.priorityGroups[groupIndex];
-    const targetIndex = direction === 'down' ? groupIndex + 1 : groupIndex - 1;
+    const step = direction === 'down' ? 1 : -1;
+    const targetIndex = adjacentGroupKey === undefined
+      ? groupIndex + step
+      : settings.priorityGroups.findIndex((group) => group.groupKey === adjacentGroupKey);
 
-    if (targetIndex < 0 || targetIndex >= settings.priorityGroups.length) {
-      // 边界移动保持幂等，原因是用户重复点击首项上移或末项下移时不应看到错误。
+    if (targetIndex < 0 || targetIndex >= settings.priorityGroups.length || Math.sign(targetIndex - groupIndex) !== step) {
+      // 相邻分组可能已被取消星标或移到另一侧，旧按钮不能反向改动新顺序。
       return settings;
     }
 
@@ -1062,7 +1078,29 @@ async function movePriorityGroup(groupKey, direction) {
   };
 }
 
-function buildRuleForCreate(rule) {
+function getGroupKeyForNewRule(targetTitle, settings, selectedGroupKey) {
+  const matches = findCustomGroupsByTitle(settings.groupRules, targetTitle);
+  if (selectedGroupKey && matches.some((rule) => rule.targetGroupKey === selectedGroupKey)) {
+    return selectedGroupKey;
+  }
+  if (selectedGroupKey || matches.length > 1) {
+    const message = selectedGroupKey ? '目标分组已变化，请核对后再保存' : '有多个同名分组，请选择要归入的分组';
+    throw Object.assign(new Error(message), { code: GROUP_SELECTION_REQUIRED });
+  }
+  if (matches.length === 1) {
+    return matches[0].targetGroupKey;
+  }
+
+  const baseKey = CUSTOM_GROUP_KEY_PREFIX + targetTitle;
+  const usedKeys = new Set(settings.groupRules.map((rule) => rule.targetGroupKey));
+  let key = baseKey;
+  for (let suffix = 2; usedKeys.has(key); suffix += 1) {
+    key = `${baseKey}#${suffix}`;
+  }
+  return key;
+}
+
+function buildRuleForCreate(rule, settings, selectedGroupKey) {
   if (!rule) {
     throw new Error('分组规则不能为空');
   }
@@ -1074,8 +1112,7 @@ function buildRuleForCreate(rule) {
     id: `rule-${now}-${Math.random().toString(36).slice(2, 8)}`,
     name,
     targetTitle,
-    // 新建规则用目标标题生成分组键，原因是后续改标题时仍需要稳定定位原浏览器分组。
-    targetGroupKey: `custom:${targetTitle}`
+    targetGroupKey: getGroupKeyForNewRule(targetTitle, settings, selectedGroupKey)
   });
 
   assertValidGroupRule(ruleForCreate);
@@ -1110,20 +1147,23 @@ function assertValidGroupRule(rule) {
   }
 }
 
-async function updateStoredSettings(updater) {
-  const stored = await chrome.storage.local.get([STORAGE_KEYS.settings]);
-  const settings = normalizeSettings(stored[STORAGE_KEYS.settings]);
-  const nextSettings = normalizeSettings(updater(settings));
-
-  await chrome.storage.local.set({ [STORAGE_KEYS.settings]: nextSettings });
-
-  return nextSettings;
+function updateStoredSettings(updater, afterSave) {
+  const write = async () => {
+    const stored = await chrome.storage.local.get([STORAGE_KEYS.settings]);
+    const settings = normalizeSettings(stored[STORAGE_KEYS.settings]);
+    const nextSettings = normalizeSettings(updater(settings));
+    await chrome.storage.local.set({ [STORAGE_KEYS.settings]: nextSettings });
+    return afterSave ? afterSave(nextSettings) : nextSettings;
+  };
+  // 各请求只接收自己的写入结果。即使前一个请求失败，下一个也从已落盘的配置开始。
+  settingsWriteQueue = settingsWriteQueue.then(write, write);
+  return settingsWriteQueue;
 }
 
-async function createGroupRule(ruleInput) {
+async function createGroupRule(ruleInput, selectedGroupKey) {
   let createdRule = null;
   const settings = await updateStoredSettings((settings) => {
-    createdRule = buildRuleForCreate(ruleInput);
+    createdRule = buildRuleForCreate(ruleInput, settings, selectedGroupKey);
 
     return Object.assign({}, settings, {
       // 追加到末尾是为了让用户新建规则默认优先级低于现有规则，避免抢占已有匹配。
@@ -1236,17 +1276,25 @@ async function moveGroupRule(ruleId, direction) {
   };
 }
 
-async function updateSettings(partialSettings) {
-  const settings = await updateStoredSettings((settings) => Object.assign(
-    {},
-    settings,
-    partialSettings || {}
-  ));
-  const reconcileResult = await reconcileCurrentWindowGroupsFromNormalizedSettings(settings);
-
-  return Object.assign({
-    settings
-  }, reconcileResult);
+async function updateSettings(partialSettings, windowId) {
+  // 旧弹窗没有发送窗口编号，收到消息就开始确定原窗口，配置写入不依赖查询成功。
+  const sourceWindow = Promise.allSettled([
+    windowId ?? chrome.windows.getCurrent().then((window) => window.id)
+  ]);
+  const { settings, grouping } = await updateStoredSettings(
+    (current) => Object.assign({}, current, partialSettings || {}),
+    async (saved) => {
+      const [source] = await sourceWindow;
+      if (source.status === 'rejected') {
+        return { settings: saved, grouping: { groupError: source.reason.message } };
+      }
+      // 按配置落盘顺序登记窗口操作。其他配置可继续保存，只有同一窗口的分组需要等待。
+      const grouping = runWindowGrouping(source.value, () => reconcileWindowGroupsFromNormalizedSettings(source.value, saved))
+        .catch((error) => ({ groupError: error.message }));
+      return { settings: saved, grouping };
+    }
+  );
+  return { settings, ...await grouping };
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1255,6 +1303,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     .catch((error) => {
       sendResponse({
         ok: false,
+        code: error?.code,
         error: error && error.message ? error.message : '操作失败'
       });
     });
@@ -1291,7 +1340,7 @@ async function showCommandBadge(text, color) {
   }
 }
 
-async function handleCommand(command) {
+async function handleCommand(command, windowId) {
   const operationMap = {
     'organize-tabs': organizeTabs
   };
@@ -1302,7 +1351,7 @@ async function handleCommand(command) {
   }
 
   try {
-    const result = await operation();
+    const result = await operation(windowId);
     if (command === 'organize-tabs' && (result.failedMoveCount > 0 || result.failedGroupCount > 0)) {
       await showCommandBadge('!', COMMAND_BADGE_ERROR_COLOR);
       return { handled: true, success: false, result };
@@ -1319,28 +1368,28 @@ async function handleCommand(command) {
   }
 }
 
-chrome.commands.onCommand.addListener((command) => {
+chrome.commands.onCommand.addListener((command, tab) => {
   // 快捷键没有前台状态区域，统一通过徽标反馈，并在内部消化错误避免未处理拒绝。
-  handleCommand(command);
+  handleCommand(command, tab?.windowId);
 });
 
 async function handleMessage(message) {
   const action = message && message.action;
 
   if (action === 'get-recently-closed-tabs') {
-    return getRecentlyClosedState();
+    return getRecentlyClosedState(message.selectedResult);
   }
 
   if (action === 'get-management-state') {
-    return getManagementState();
+    return getManagementState(message.windowId);
   }
 
   if (action === 'get-duplicate-overview') {
-    return getDuplicateOverview();
+    return getDuplicateOverview(message.windowId);
   }
 
   if (action === 'organize-tabs') {
-    return organizeTabs();
+    return organizeTabs(message.windowId);
   }
 
   if (action === 'scan-duplicates') {
@@ -1352,7 +1401,7 @@ async function handleMessage(message) {
   }
 
   if (action === 'close-search-result-tab') {
-    return closeSearchResultTab(message.tabId);
+    return closeSearchResultTab(message.tabId, message.expectedUrl);
   }
 
   if (action === 'toggle-priority-group') {
@@ -1360,11 +1409,11 @@ async function handleMessage(message) {
   }
 
   if (action === 'move-priority-group') {
-    return movePriorityGroup(message.groupKey, message.direction);
+    return movePriorityGroup(message.groupKey, message.direction, message.adjacentGroupKey);
   }
 
   if (action === 'create-group-rule') {
-    return createGroupRule(message.rule);
+    return createGroupRule(message.rule, message.selectedGroupKey);
   }
 
   if (action === 'update-group-rule') {
@@ -1380,7 +1429,7 @@ async function handleMessage(message) {
   }
 
   if (action === 'update-settings') {
-    return updateSettings(message.settings);
+    return updateSettings(message.settings, message.windowId);
   }
 
   if (action === 'activate-tab') {

@@ -8,6 +8,8 @@ const COLOR_SCHEMES = Object.freeze({
 
 const state = {
   tabs: [],
+  // 本次弹窗中已关闭的标签，不能被正在返回的旧窗口快照重新加回列表。
+  closedTabIds: new Set(),
   recentlyClosedTabs: [],
   groups: [],
   settings: {
@@ -25,7 +27,7 @@ const state = {
     visible: false,
     windowId: null,
     groups: [],
-    selectedGroupKeys: [],
+    selectedGroupKeys: new Set(),
     resultMessage: ''
   },
   currentWindowId: null,
@@ -34,6 +36,7 @@ const state = {
   visibleTabs: [],
   selectedIndex: 0,
   selectedResultKey: null,
+  pendingClosedSelection: null,
   colorScheme: DEFAULT_COLOR_SCHEME,
   moreToolsVisible: false,
   busy: false,
@@ -46,6 +49,7 @@ const state = {
   // 高级管理默认只展示摘要，用户点开某一项后再显示详情，避免低频操作同时占满弹窗。
   activeManagementPanel: '',
   duplicateOverviewScheduled: false,
+  duplicateOverviewVersion: 0,
   sortHelpVisible: false,
   actionStatusResetTimer: null,
   ruleEditor: {
@@ -70,11 +74,19 @@ const GROUPING = globalThis.TabGodGrouping;
 function sendMessage(action, payload = {}) {
   return chrome.runtime.sendMessage(Object.assign({ action }, payload)).then((response) => {
     if (!response || !response.ok) {
-      throw new Error(response && response.error ? response.error : '操作失败');
+      throw Object.assign(new Error(response?.error || '操作失败'), { code: response?.code });
     }
 
     return response.payload;
   });
+}
+
+async function getPopupWindowId() {
+  return state.currentWindowId ?? (await chrome.windows.getCurrent()).id;
+}
+
+function excludeClosedTabs(tabs) {
+  return state.closedTabIds.size ? tabs.filter((tab) => !state.closedTabIds.has(tab.id)) : tabs;
 }
 
 function buildPopupTabSnapshots(tabs, context = {}) {
@@ -122,7 +134,7 @@ async function loadPopupStateFromBrowser(options = {}) {
   const currentTabsPromise = chrome.tabs.query(options.currentWindowOnly
     ? { currentWindow: true }
     : { currentWindow: true, active: true });
-  const [currentTabs, allTabs, stored] = await Promise.all([
+  const [currentTabs, queriedTabs, stored] = await Promise.all([
     currentTabsPromise,
     options.currentWindowOnly ? currentTabsPromise : chrome.tabs.query({}),
     storedPromise
@@ -131,6 +143,7 @@ async function loadPopupStateFromBrowser(options = {}) {
     ? currentTabs[0].windowId
     : null;
   const settings = GROUPING.normalizeSettings(stored[POPUP_STORAGE_KEYS.settings]);
+  const allTabs = excludeClosedTabs(queriedTabs);
 
   return {
     tabs: buildPopupTabSnapshots(allTabs, { currentWindowId, normalizedSettings: settings }),
@@ -239,14 +252,22 @@ function resetRecentlyClosedTabsCache() {
   state.recentlyClosedTabsVersion += 1;
 }
 
-function invalidateRecentlyClosedTabs() {
+function invalidateRecentlyClosedTabs(renderOptions) {
+  const selected = state.visibleTabs[state.selectedIndex];
+  if (state.selectedResultKey !== null && selected?.resultType === GROUPING.RECENTLY_CLOSED_RESULT_TYPE) {
+    // 等最新会话确认这个页面仍可恢复。若它真的消失，再用原位置选择相邻结果。
+    state.pendingClosedSelection = {
+      index: state.selectedIndex,
+      result: { id: selected.id, windowTabIndex: selected.windowTabIndex }
+    };
+  }
   resetRecentlyClosedTabsCache();
 
   if (state.query && !state.recentlyClosedTabsLoading) {
     loadRecentlyClosedTabs();
   }
 
-  renderTabs();
+  renderTabs(renderOptions);
 }
 
 function bindRecentlyClosedSessionEvents() {
@@ -333,7 +354,7 @@ async function loadState(options = {}) {
 function loadAllTabsAfterInitialRender(loadVersion) {
   window.setTimeout(async () => {
     try {
-      const allTabs = await chrome.tabs.query({});
+      const allTabs = excludeClosedTabs(await chrome.tabs.query({}));
 
       if (loadVersion !== state.loadVersion) {
         return;
@@ -384,7 +405,8 @@ async function loadRecentlyClosedTabs() {
   let shouldRender = false;
 
   try {
-    const data = await sendMessage('get-recently-closed-tabs');
+    const payload = state.pendingClosedSelection ? { selectedResult: state.pendingClosedSelection.result } : {};
+    const data = await sendMessage('get-recently-closed-tabs', payload);
 
     if (requestVersion !== state.recentlyClosedTabsVersion) {
       return;
@@ -398,9 +420,10 @@ async function loadRecentlyClosedTabs() {
       return;
     }
 
-    // 最近关闭只是搜索增强，失败时保持已打开标签搜索可用，避免把慢路径变成主路径错误。
-    state.recentlyClosedTabs = [];
-    state.recentlyClosedTabsLoaded = true;
+    // 读取失败不能证明原会话已消失。保持原选择待确认，用户仍可另选已打开的页面。
+    if (state.pendingClosedSelection !== null) {
+      setStatus('暂时无法读取最近关闭记录，请重新选择结果');
+    }
     shouldRender = true;
   } finally {
     state.recentlyClosedTabsLoading = false;
@@ -428,7 +451,7 @@ async function loadManagementState(options = {}) {
   }
 
   try {
-    const data = await sendMessage('get-management-state');
+    const data = await sendMessage('get-management-state', { windowId: state.currentWindowId });
     state.groups = data.groups || [];
     state.settings = data.settings || state.settings;
     state.managementLoaded = true;
@@ -452,13 +475,20 @@ async function loadManagementState(options = {}) {
 }
 
 async function loadDuplicateOverview() {
+  const version = ++state.duplicateOverviewVersion;
   try {
-    const data = await sendMessage('get-duplicate-overview');
+    const data = await sendMessage('get-duplicate-overview', { windowId: state.currentWindowId });
+    if (version !== state.duplicateOverviewVersion) {
+      return;
+    }
     state.overview = Object.assign({}, state.overview, {
       duplicateCount: Number(data.duplicateCount) || 0
     });
     renderOverview();
   } catch (error) {
+    if (version !== state.duplicateOverviewVersion) {
+      return;
+    }
     // 重复数量只用于轻提示，失败不应该影响一键整理主路径。
     const duplicateHint = document.getElementById('duplicateHintText');
     duplicateHint.textContent = '';
@@ -479,14 +509,19 @@ function bindEvents() {
     state.duplicateReview.visible = false;
     state.duplicateReview.windowId = null;
     state.duplicateReview.groups = [];
-    state.duplicateReview.selectedGroupKeys = [];
+    state.duplicateReview.selectedGroupKeys.clear();
     state.duplicateReview.resultMessage = '';
     renderDuplicateReview();
   });
   document.getElementById('searchInput').addEventListener('input', (event) => {
-    state.query = event.target.value.trim().toLowerCase();
+    const query = normalizeSearchText(event.target.value);
+    if (query === state.query) {
+      return;
+    }
+    state.query = query;
     state.selectedIndex = 0;
     state.selectedResultKey = null;
+    state.pendingClosedSelection = null;
     renderOverview();
     renderTabs();
     if (state.query) {
@@ -529,6 +564,9 @@ async function runAction(action, payload = {}, options = {}) {
   setBusy(true);
 
   try {
+    if (action === 'organize-tabs') {
+      payload = { ...payload, windowId: await getPopupWindowId() };
+    }
     const result = await sendMessage(action, payload);
     const message = formatActionResult(action, result);
     setStatus(message);
@@ -569,7 +607,7 @@ async function scanDuplicates() {
     state.duplicateReview.visible = true;
     state.duplicateReview.windowId = Number.isInteger(result.windowId) ? result.windowId : null;
     state.duplicateReview.groups = result.groups || [];
-    state.duplicateReview.selectedGroupKeys = state.duplicateReview.groups.map((group) => group.duplicateKey);
+    state.duplicateReview.selectedGroupKeys = new Set(state.duplicateReview.groups.map((group) => group.duplicateKey));
     state.duplicateReview.resultMessage = '';
     renderDuplicateReview();
     focusDuplicateReviewPanel();
@@ -595,7 +633,7 @@ async function scanDuplicates() {
 
 async function closeSelectedDuplicates() {
   const selectedGroups = state.duplicateReview.groups.filter((group) => {
-    return state.duplicateReview.selectedGroupKeys.includes(group.duplicateKey);
+    return state.duplicateReview.selectedGroupKeys.has(group.duplicateKey);
   });
   const selectedCloseCount = selectedGroups.reduce((total, group) => total + group.closeCount, 0);
 
@@ -612,6 +650,7 @@ async function closeSelectedDuplicates() {
       // 同时提交扫描时的重复组和候选编号，后台只会关闭原确认快照与当前状态的交集。
       groups: selectedGroups.map((group) => ({
         duplicateKey: group.duplicateKey,
+        keepTabId: group.keepTabId,
         closeTabIds: group.closeTabIds
       }))
     });
@@ -621,7 +660,7 @@ async function closeSelectedDuplicates() {
     state.duplicateReview.visible = true;
     state.duplicateReview.windowId = null;
     state.duplicateReview.groups = [];
-    state.duplicateReview.selectedGroupKeys = [];
+    state.duplicateReview.selectedGroupKeys.clear();
     state.duplicateReview.resultMessage = resultMessage;
     setStatus(resultMessage);
     setActionStatus(resultMessage, { success: failedCount === 0, error: failedCount > 0 });
@@ -641,7 +680,7 @@ async function openSearchResult(result) {
     return;
   }
 
-  if (result.resultType === 'recentlyClosed') {
+  if (result.resultType === GROUPING.RECENTLY_CLOSED_RESULT_TYPE) {
     if (!result.sessionId) {
       setStatus('历史标签无效');
       return;
@@ -704,12 +743,12 @@ function getSearchResultGroupLabel(tab) {
   const groupKey = String(tab && tab.groupKey ? tab.groupKey : '').trim();
   const groupTitle = String(tab && tab.groupTitle ? tab.groupTitle : '').trim();
 
-  if (groupKey && !groupKey.startsWith('custom:')) {
+  if (groupKey && !groupKey.startsWith(GROUPING.CUSTOM_GROUP_KEY_PREFIX)) {
     // 搜索结果需要完整主域名帮助区分不同后缀，不能沿用原生分组的短标题。
     return groupKey;
   }
 
-  return groupTitle || groupKey.replace(/^custom:/, '') || '其他';
+  return groupTitle || groupKey.slice(GROUPING.CUSTOM_GROUP_KEY_PREFIX.length) || '其他';
 }
 
 function handleSearchResultNavigationKeydown(event, options = {}) {
@@ -734,6 +773,9 @@ function handleSearchResultNavigationKeydown(event, options = {}) {
 
   if (event.key === 'Enter') {
     event.preventDefault();
+    if (state.pendingClosedSelection !== null) {
+      return true;
+    }
     const selectedTab = getSearchResultTabFromNavigationEvent(event, visibleTabs);
 
     if (!selectedTab) {
@@ -778,6 +820,10 @@ function selectSearchResult(index, shouldFocus) {
   const tabList = document.getElementById('searchResultList');
   const items = tabList ? tabList.querySelectorAll('.quick-result-item') : [];
   const selectedIndex = clampSelectedIndex(index, state.visibleTabs.length);
+  if (selectedIndex < 0 && state.pendingClosedSelection !== null) {
+    return;
+  }
+  state.pendingClosedSelection = null;
   state.selectedResultKey = getSearchResultKey(state.visibleTabs[selectedIndex]);
 
   if (items.length !== state.visibleTabs.length) {
@@ -856,7 +902,7 @@ function getSearchResultTabFromNavigationEvent(event, visibleTabs) {
     return focusedTab;
   }
 
-  return visibleTabs[clampSelectedIndex(state.selectedIndex, visibleTabs.length)];
+  return visibleTabs[state.selectedIndex];
 }
 
 async function closeSearchResultTab(tab, event) {
@@ -874,16 +920,31 @@ async function closeSearchResultTab(tab, event) {
   }
 
   try {
-    const result = await sendMessage('close-search-result-tab', { tabId: tab.id });
+    const result = await sendMessage('close-search-result-tab', { tabId: tab.id, expectedUrl: tab.url });
+    if (result.changedTab) {
+      const [updated] = buildPopupTabSnapshots([result.changedTab], {
+        currentWindowId: state.currentWindowId, normalizedSettings: state.settings
+      });
+      state.tabs = state.tabs.map((item) => item.id === updated.id ? updated : item);
+      renderTabs();
+      setStatus(result.changedTab.pendingUrl ? '页面正在跳转，请稍后核对再关闭' : '页面已变化，请核对更新后的结果再关闭');
+      focusSelectedSearchResult();
+      await loadDuplicateOverview();
+      return;
+    }
     const closedTabId = Number.isInteger(result.closedTabId) ? result.closedTabId : tab.id;
     const displayName = result.title || getSearchResultDisplayName(tab);
 
-    state.tabs = state.tabs.filter((item) => item.id !== closedTabId);
+    state.closedTabIds.add(closedTabId);
+    state.tabs = excludeClosedTabs(state.tabs);
+    state.overview = buildPopupOverview(state.tabs);
     const remainingVisibleCount = state.visibleTabs.filter((item) => item.id !== closedTabId).length;
     state.selectedIndex = clampSelectedIndexAfterClose(state.selectedIndex, remainingVisibleCount);
+    renderOverview();
     renderTabs();
     setStatus(`已关闭：${displayName}`);
     focusSelectedSearchResult();
+    await loadDuplicateOverview();
   } catch (error) {
     setStatus(error && error.message ? error.message : '关闭失败，请稍后重试');
     focusSelectedSearchResult();
@@ -1057,10 +1118,19 @@ async function saveGroupThreshold() {
 
   try {
     const result = await sendMessage('update-settings', {
-      settings: { minTabsPerGroup }
+      settings: { minTabsPerGroup }, windowId: await getPopupWindowId()
     });
     state.settings = result.settings || state.settings;
-    setStatus(`已保存分组阈值：至少 ${state.settings.minTabsPerGroup} 个标签，已重新梳理当前窗口分组`);
+    const savedMessage = `已保存分组阈值：至少 ${state.settings.minTabsPerGroup} 个标签`;
+    if (result.groupError) {
+      renderSettings();
+      renderManagementOverview();
+      setStatus(`${savedMessage}，当前窗口分组未完成：${result.groupError}`);
+      return;
+    }
+    const groupStatus = result.failedGroupCount > 0
+      ? `${result.failedGroupCount} 处分组调整失败` : '已重新梳理当前窗口分组';
+    setStatus(`${savedMessage}，${groupStatus}`);
     await loadState({ keepStatus: true, keepMoreToolsFocus: true });
   } catch (error) {
     setStatus(error.message || '保存分组阈值失败');
@@ -1182,7 +1252,7 @@ function formatGroupRuleCondition(condition) {
   return `${fieldLabelMap[condition.field] || condition.field}${operatorLabelMap[condition.operator] || condition.operator} ${condition.value || '未填写'}`;
 }
 
-function formatConditionTreeSummary(node) {
+function formatConditionTreeSummary(node, parentLogic) {
   if (!node) {
     return '未配置条件';
   }
@@ -1192,7 +1262,13 @@ function formatConditionTreeSummary(node) {
   }
 
   const separator = node.logic === 'or' ? ' 或 ' : ' 且 ';
-  return (node.children || []).map(formatConditionTreeSummary).join(separator);
+  const children = node.children || [];
+  const childParentLogic = children.length > 1 ? node.logic : parentLogic;
+  const summary = children.map((child) => formatConditionTreeSummary(child, childParentLogic)).join(separator);
+  if (parentLogic && parentLogic !== node.logic && children.length > 1) {
+    return `（${summary}）`;
+  }
+  return summary;
 }
 
 function countDraftConditions(node) {
@@ -1336,6 +1412,7 @@ function renderGroupRuleForm() {
   setRuleFormStatus('');
   document.getElementById('groupRuleNameInput').value = draft.name || '';
   document.getElementById('groupRuleTargetTitleInput').value = draft.targetTitle || '';
+  renderRuleGroupChoices(draft.targetTitle);
   document.getElementById('groupRuleThresholdInput').value = Number.isInteger(draft.minTabsPerGroup) ? String(draft.minTabsPerGroup) : '';
   document.getElementById('groupRuleEnabledInput').checked = draft.enabled !== false;
   document.getElementById('groupRuleThresholdHelp').textContent = `当前全局：至少 ${state.settings.minTabsPerGroup || 2} 个标签。`;
@@ -1346,6 +1423,34 @@ function renderGroupRuleForm() {
   conditionList.innerHTML = '';
   conditionList.appendChild(renderConditionGroup(draft.conditionTree || createDefaultConditionGroup('and')));
   bindConditionTreeEvents(conditionList);
+}
+
+function renderRuleGroupChoices(targetTitle) {
+  const field = document.getElementById('groupRuleTargetChoiceField');
+  const select = document.getElementById('groupRuleTargetChoice');
+  const matches = state.ruleEditor.editingRuleId
+    ? []
+    : GROUPING.findCustomGroupsByTitle(state.settings.groupRules, targetTitle);
+  const previousKey = select.value;
+  field.hidden = matches.length < 2;
+  field.classList.toggle('is-hidden', field.hidden);
+  select.disabled = field.hidden;
+  select.innerHTML = '';
+  if (field.hidden) {
+    return;
+  }
+
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = '请选择分组';
+  select.appendChild(placeholder);
+  for (const rule of matches) {
+    const option = document.createElement('option');
+    option.value = rule.targetGroupKey;
+    option.textContent = `${rule.name}（${rule.targetGroupKey}）`;
+    select.appendChild(option);
+  }
+  select.value = matches.some((rule) => rule.targetGroupKey === previousKey) ? previousKey : '';
 }
 
 function updateGroupRuleFormPreview() {
@@ -1382,12 +1487,16 @@ function updateRuleDraftFromForm() {
   }
 
   const thresholdValue = document.getElementById('groupRuleThresholdInput').value;
+  const targetTitle = document.getElementById('groupRuleTargetTitleInput').value.trim();
+  if (targetTitle !== state.ruleEditor.draft.targetTitle) {
+    renderRuleGroupChoices(targetTitle);
+  }
   updateConditionTreeFromForm();
 
   state.ruleEditor.draft = {
     conditionTree: state.ruleEditor.draft.conditionTree || createDefaultConditionGroup('and'),
     name: document.getElementById('groupRuleNameInput').value.trim(),
-    targetTitle: document.getElementById('groupRuleTargetTitleInput').value.trim(),
+    targetTitle,
     enabled: document.getElementById('groupRuleEnabledInput').checked,
     minTabsPerGroup: thresholdValue ? Number(thresholdValue) : null
   };
@@ -1553,8 +1662,10 @@ function buildRulePayloadFromDraft() {
 
 async function saveGroupRule(event) {
   event.preventDefault();
+  const previousFocus = document.activeElement;
   setRuleFormStatus('正在保存分组规则...');
   setBusy(true);
+  let savedRuleId;
 
   try {
     const rule = buildRulePayloadFromDraft();
@@ -1565,18 +1676,26 @@ async function saveGroupRule(event) {
     } : {
       rule
     };
+    const groupChoice = document.getElementById('groupRuleTargetChoice');
+    if (action === 'create-group-rule' && !groupChoice.disabled && groupChoice.value) {
+      payload.selectedGroupKey = groupChoice.value;
+    }
     const result = await sendMessage(action, payload);
-    state.settings = result.settings || state.settings;
-    setRuleFormStatus(`已保存分组规则：${rule.name || rule.targetTitle}`);
+    savedRuleId = result.rule.id;
     closeGroupRuleForm();
-    renderGroupRules();
-    renderManagementOverview();
-    setStatus(`已保存分组规则：${rule.name || rule.targetTitle}`);
+    await refreshGroupRuleViews(result.settings, formatActionResult(action, result));
   } catch (error) {
+    if (error.code === GROUPING.GROUP_SELECTION_REQUIRED) {
+      // 其他窗口可能刚改过规则，保留表单并用最新配置更新同名选项。
+      await loadManagementState({ skipBusy: true, keepStatus: true });
+    }
     setRuleFormStatus(error.message || '保存分组规则失败', { error: true });
     setStatus(error.message || '保存分组规则失败');
   } finally {
     setBusy(false);
+    if (savedRuleId) {
+      focusGroupRuleButton(savedRuleId, 'edit-rule', previousFocus);
+    }
   }
 }
 
@@ -1632,20 +1751,59 @@ async function moveGroupRuleWithoutReload(ruleId, direction) {
 }
 
 async function applyGroupRuleMutationWithoutReload(action, payload) {
+  const previousFocus = document.activeElement;
   setBusy(true);
 
   try {
     const result = await sendMessage(action, payload);
-    state.settings = result.settings || state.settings;
-    renderGroupRules();
-    renderManagementOverview();
-    setStatus(formatActionResult(action, result));
+    await refreshGroupRuleViews(result.settings, formatActionResult(action, result));
   } catch (error) {
     setStatus(error.message || '更新分组规则失败');
   } finally {
-    // 规则管理只影响规则列表显示，避免完整刷新把用户从高级管理区域带回搜索框。
     setBusy(false);
+    focusGroupRuleButton(payload.ruleId, previousFocus?.dataset.action, previousFocus);
   }
+}
+
+async function refreshGroupRuleViews(settings, message) {
+  state.settings = settings;
+  try {
+    const windowId = await getPopupWindowId();
+    const [tabs, management] = await Promise.all([
+      chrome.tabs.query({}),
+      sendMessage('get-management-state', { windowId })
+    ]);
+    const openTabs = excludeClosedTabs(tabs);
+    state.settings = management.settings;
+    state.tabs = buildPopupTabSnapshots(openTabs, { currentWindowId: windowId, normalizedSettings: management.settings });
+    state.overview = { ...buildPopupOverview(openTabs), duplicateCount: state.overview.duplicateCount };
+    state.groups = management.groups;
+    state.managementLoaded = true;
+    renderGroups();
+    renderOverview();
+    setStatus(message);
+  } catch (error) {
+    state.managementLoaded = false;
+    setStatus(`${message}，分组预览刷新失败：${error.message}`);
+  }
+  renderGroupRules();
+  renderManagementOverview();
+  invalidateRecentlyClosedTabs({ scrollSelected: Boolean(state.query) });
+}
+
+function focusGroupRuleButton(ruleId, action, previousFocus) {
+  if (!state.moreToolsVisible || state.activeManagementPanel !== 'rules' || state.query) {
+    return;
+  }
+  // 只有焦点仍在原控件或因重绘回到页面时才恢复，保留用户在等待期间主动切换的焦点。
+  if (document.activeElement !== previousFocus && document.activeElement !== document.body) {
+    return;
+  }
+  const buttons = Array.from(document.getElementById('groupRuleList').querySelectorAll('button[data-rule-id]'))
+    .filter((button) => button.dataset.ruleId === ruleId && !button.disabled);
+  const target = buttons.find((button) => button.dataset.action === action)
+    || buttons[0] || document.getElementById('newGroupRuleButton');
+  target.focus();
 }
 
 function renderGroups() {
@@ -1672,6 +1830,7 @@ function renderGroups() {
           type="button"
           data-action="move-priority-up"
           data-group-key="${escapeHtml(group.groupKey)}"
+          data-adjacent-group-key="${escapeHtml(starredGroups[priorityIndex - 1]?.groupKey)}"
           data-static-disabled="${canMoveUp ? 'false' : 'true'}"
           ${canMoveUp ? '' : 'disabled'}
           title="上移优先分组"
@@ -1682,6 +1841,7 @@ function renderGroups() {
           type="button"
           data-action="move-priority-down"
           data-group-key="${escapeHtml(group.groupKey)}"
+          data-adjacent-group-key="${escapeHtml(starredGroups[priorityIndex + 1]?.groupKey)}"
           data-static-disabled="${canMoveDown ? 'false' : 'true'}"
           ${canMoveDown ? '' : 'disabled'}
           title="下移优先分组"
@@ -1713,9 +1873,11 @@ function renderGroups() {
       const action = button.dataset.action === 'move-priority-up' || button.dataset.action === 'move-priority-down'
         ? 'move-priority-group'
         : 'toggle-priority-group';
-      const payload = action === 'move-priority-group'
-        ? { groupKey: button.dataset.groupKey, direction: button.dataset.action === 'move-priority-down' ? 'down' : 'up' }
-        : { groupKey: button.dataset.groupKey };
+      const payload = { groupKey: button.dataset.groupKey };
+      if (action === 'move-priority-group') {
+        payload.direction = button.dataset.action === 'move-priority-down' ? 'down' : 'up';
+        payload.adjacentGroupKey = button.dataset.adjacentGroupKey;
+      }
 
       runAction(action, payload, {
         loadStateOptions: { keepMoreToolsFocus: true }
@@ -1733,7 +1895,6 @@ function renderDuplicateReview() {
   const rescanButton = document.getElementById('rescanDuplicatesButton');
   const cancelButton = document.getElementById('cancelDuplicateReviewButton');
   const totalCloseCount = state.duplicateReview.groups.reduce((total, group) => total + group.closeCount, 0);
-  const selectedCloseCount = getSelectedDuplicateCloseCount();
   const hasResult = Boolean(state.duplicateReview.resultMessage);
 
   section.classList.toggle('is-hidden', !state.duplicateReview.visible);
@@ -1746,7 +1907,7 @@ function renderDuplicateReview() {
   result.hidden = !hasResult;
   help.classList.toggle('is-hidden', hasResult);
   help.hidden = hasResult;
-  closeButton.textContent = selectedCloseCount > 0 ? `关闭已选 ${selectedCloseCount} 个` : '关闭已选重复标签';
+  renderDuplicateSelectionCount(closeButton);
   closeButton.classList.toggle('is-hidden', hasResult);
   closeButton.hidden = hasResult;
   rescanButton.classList.toggle('is-hidden', !hasResult);
@@ -1767,7 +1928,7 @@ function renderDuplicateReview() {
   }
 
   state.duplicateReview.groups.forEach((group) => {
-    const checked = state.duplicateReview.selectedGroupKeys.includes(group.duplicateKey);
+    const checked = state.duplicateReview.selectedGroupKeys.has(group.duplicateKey);
     const item = document.createElement('label');
     item.className = 'duplicate-review-item';
     item.innerHTML = `
@@ -1786,30 +1947,24 @@ function renderDuplicateReview() {
       const duplicateKey = checkbox.dataset.duplicateKey;
 
       if (checkbox.checked) {
-        state.duplicateReview.selectedGroupKeys = Array.from(new Set([
-          ...state.duplicateReview.selectedGroupKeys,
-          duplicateKey
-        ]));
+        state.duplicateReview.selectedGroupKeys.add(duplicateKey);
       } else {
-        state.duplicateReview.selectedGroupKeys = state.duplicateReview.selectedGroupKeys.filter((key) => key !== duplicateKey);
+        state.duplicateReview.selectedGroupKeys.delete(duplicateKey);
       }
 
-      renderDuplicateReview();
+      renderDuplicateSelectionCount(closeButton);
     });
   });
 }
 
-function getSelectedDuplicateCloseCount() {
-  return state.duplicateReview.groups.reduce((total, group) => {
-    if (!state.duplicateReview.selectedGroupKeys.includes(group.duplicateKey)) {
-      return total;
-    }
-
-    return total + group.closeCount;
+function renderDuplicateSelectionCount(closeButton) {
+  const selectedCloseCount = state.duplicateReview.groups.reduce((total, group) => {
+    return state.duplicateReview.selectedGroupKeys.has(group.duplicateKey) ? total + group.closeCount : total;
   }, 0);
+  closeButton.textContent = selectedCloseCount > 0 ? `关闭已选 ${selectedCloseCount} 个` : '关闭已选重复标签';
 }
 
-function renderTabs() {
+function renderTabs({ scrollSelected = true } = {}) {
   const tabList = document.getElementById('searchResultList');
   const focusedElement = document.activeElement;
   const restoreResultFocus = Boolean(focusedElement && tabList.contains(focusedElement));
@@ -1820,14 +1975,19 @@ function renderTabs() {
   const preservedIndex = state.selectedResultKey === null
     ? -1
     : visibleTabs.findIndex((tab) => getSearchResultKey(tab) === state.selectedResultKey);
-  const selectedIndex = preservedIndex >= 0
-    ? preservedIndex
-    : clampSelectedIndexAfterClose(state.selectedIndex, visibleTabs.length);
+  let selectedIndex = -1;
+  if (state.pendingClosedSelection === null || state.recentlyClosedTabsLoaded) {
+    const previousIndex = state.pendingClosedSelection?.index ?? state.selectedIndex;
+    selectedIndex = preservedIndex >= 0
+      ? preservedIndex
+      : clampSelectedIndexAfterClose(previousIndex, visibleTabs.length);
+    state.pendingClosedSelection = null;
+    if (state.selectedResultKey !== null) {
+      state.selectedResultKey = getSearchResultKey(visibleTabs[selectedIndex]);
+    }
+  }
   state.visibleTabs = visibleTabs;
   state.selectedIndex = selectedIndex;
-  if (state.selectedResultKey !== null) {
-    state.selectedResultKey = getSearchResultKey(visibleTabs[selectedIndex]);
-  }
   document.getElementById('visibleCount').textContent = `${visibleTabs.length} 个结果`;
   document.getElementById('resultTitle').textContent = state.query ? '搜索结果' : '最近使用';
   renderSortHelp();
@@ -1853,10 +2013,10 @@ function renderTabs() {
     // 结果项外层改成 article，原因是右侧要预留独立操作槽，避免后续按钮语义挤在同一个根节点里。
     const item = document.createElement('article');
     item.className = `tab-item quick-result-item${index === selectedIndex ? ' is-selected' : ''}`;
-    item.dataset.action = tab.resultType === 'recentlyClosed' ? 'restore' : 'activate';
+    const isRecentlyClosed = tab.resultType === GROUPING.RECENTLY_CLOSED_RESULT_TYPE;
+    item.dataset.action = isRecentlyClosed ? 'restore' : 'activate';
     item.dataset.tabId = String(tab.id);
     const groupLabel = getSearchResultGroupLabel(tab);
-    const isRecentlyClosed = tab.resultType === 'recentlyClosed';
     const windowLabel = isCurrentPage(tab)
       ? '当前页'
       : tab.windowLabel || (tab.isCurrentWindow ? '当前窗口' : '其他窗口');
@@ -1898,7 +2058,9 @@ function renderTabs() {
     tabList.appendChild(item);
   });
 
-  keepSelectedResultVisible(tabList);
+  if (scrollSelected) {
+    keepSelectedResultVisible(tabList);
+  }
   if (restoreResultFocus) {
     focusSelectedSearchResult(restoreCloseFocus);
   }
@@ -2004,12 +2166,16 @@ function getTokenMatchScore(parts, token) {
     return 0;
   }
 
-  return Math.max(
-    parts.title.includes(token) ? 180 : 0,
-    parts.url.includes(token) ? 80 : 0,
-    isSubsequenceMatch(parts.title, token) ? 60 : 0,
-    isSubsequenceMatch(parts.url, token) ? 40 : 0
-  );
+  if (parts.title.includes(token)) {
+    return 180;
+  }
+  if (parts.url.includes(token)) {
+    return 80;
+  }
+  if (isSubsequenceMatch(parts.title, token)) {
+    return 60;
+  }
+  return isSubsequenceMatch(parts.url, token) ? 40 : 0;
 }
 
 function getTokenizedSearchMatchScore(parts, tokens) {
@@ -2040,13 +2206,15 @@ function getSearchMatchScoreFromNormalizedQuery(tab, normalizedQuery, tokens) {
   }
 
   const parts = getSearchFieldParts(tab);
-  const phraseScore = Math.max(
-    parts.title === normalizedQuery ? 400 : 0,
-    parts.title.includes(normalizedQuery) ? 300 : 0,
-    parts.url.includes(normalizedQuery) ? 100 : 0
-  );
+  if (parts.title === normalizedQuery) {
+    return 400;
+  }
+  if (parts.title.includes(normalizedQuery)) {
+    return 300;
+  }
 
-  return Math.max(phraseScore, getTokenizedSearchMatchScore(parts, tokens));
+  const urlScore = parts.url.includes(normalizedQuery) ? 100 : 0;
+  return Math.max(urlScore, getTokenizedSearchMatchScore(parts, tokens));
 }
 
 function getSearchMatchScore(tab, query) {
@@ -2064,7 +2232,7 @@ function normalizeSortTime(value) {
 }
 
 function getSearchSortTime(tab) {
-  return normalizeSortTime(tab && tab.resultType === 'recentlyClosed'
+  return normalizeSortTime(tab && tab.resultType === GROUPING.RECENTLY_CLOSED_RESULT_TYPE
     ? tab.closedAt
     : tab && tab.lastAccessedAt);
 }
@@ -2119,18 +2287,30 @@ function compareSearchTabs(leftRecord, rightRecord) {
   return String(left.id || '').localeCompare(String(right.id || ''), 'zh-CN');
 }
 
+function limitVisibleResults(ranked, limit, selectedKey, getTab = (tab) => tab) {
+  const visible = ranked.slice(0, limit).map(getTab);
+  if (selectedKey && ranked.length > limit) {
+    // 排名下降仍是同一页面，保留最后一个显示位置，避免回车切到顶替它的结果。
+    const index = ranked.findIndex((item) => getSearchResultKey(getTab(item)) === selectedKey);
+    if (index >= limit) {
+      visible[limit - 1] = getTab(ranked[index]);
+    }
+  }
+  return visible;
+}
+
 function getVisibleTabsFromState(sourceState) {
   const query = normalizeSearchText(sourceState.query);
   const tabs = Array.isArray(sourceState.tabs) ? sourceState.tabs : [];
 
   if (!query) {
-    return tabs
+    const recent = tabs
       .filter((tab) => {
         // 最近使用列表用于“切回别的页面”，当前窗口的当前标签继续展示会浪费首屏位置。
         return !isCurrentPage(tab);
       })
-      .sort(compareRecentTabs)
-      .slice(0, DEFAULT_RECENT_RESULT_LIMIT);
+      .sort(compareRecentTabs);
+    return limitVisibleResults(recent, DEFAULT_RECENT_RESULT_LIMIT, sourceState.selectedResultKey);
   }
 
   const recentlyClosedTabs = Array.isArray(sourceState.recentlyClosedTabs) ? sourceState.recentlyClosedTabs : [];
@@ -2141,7 +2321,7 @@ function getVisibleTabsFromState(sourceState) {
     ...recentlyClosedTabs.filter((tab) => !openUrls.has(tab.url))
   ];
 
-  return searchPool
+  const matches = searchPool
     .map((tab) => {
       const matchScore = getSearchMatchScoreFromNormalizedQuery(tab, query, tokens);
 
@@ -2152,9 +2332,8 @@ function getVisibleTabsFromState(sourceState) {
       };
     })
     .filter((record) => record.matchScore > 0)
-    .sort(compareSearchTabs)
-    .slice(0, SEARCH_RESULT_LIMIT)
-    .map((record) => record.tab);
+    .sort(compareSearchTabs);
+  return limitVisibleResults(matches, SEARCH_RESULT_LIMIT, sourceState.selectedResultKey, (record) => record.tab);
 }
 
 function clampSelectedIndex(index, total) {

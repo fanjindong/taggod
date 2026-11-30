@@ -673,6 +673,7 @@ kbd {
 }
 
 .rule-field input,
+.rule-field select,
 .condition-row input,
 .condition-row select {
   min-width: 0;
@@ -1490,6 +1491,7 @@ button:disabled {
 
 .setting-field input,
 .rule-field input,
+.rule-field select,
 .condition-row input,
 .condition-row select,
 .condition-group-header select {

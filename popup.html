@@ -64,22 +64,23 @@
           <button id="scanDuplicatesButton" type="button" title="智能去重会先确认，不会直接关闭。">智能去重</button>
           <button id="moreToolsButton" class="secondary-management-button" type="button" aria-expanded="false" aria-controls="moreToolsSection">高级管理</button>
         </div>
-        <section id="duplicateReviewSection" class="list-section duplicate-review-panel is-hidden" aria-label="重复标签确认" tabindex="-1" hidden>
-          <div class="section-title">
-            <div class="section-title-main">
-              <h2>重复页面清理</h2>
-            </div>
-            <span id="duplicateReviewCount">0 个可关闭</span>
+      </section>
+
+      <section id="duplicateReviewSection" class="list-section duplicate-review-panel is-hidden" aria-label="重复标签确认" tabindex="-1" hidden>
+        <div class="section-title">
+          <div class="section-title-main">
+            <h2>重复页面清理</h2>
           </div>
-          <p id="duplicateReviewHelp" class="helper-text duplicate-review-help">固定、当前、播放声音或正在跳转的标签不会关闭，其余默认保留最左侧标签。</p>
-          <p id="duplicateReviewResult" class="duplicate-review-result is-hidden" role="status" hidden></p>
-          <div id="duplicateReviewList" class="duplicate-review-list"></div>
-          <div class="review-actions">
-            <button id="closeSelectedDuplicatesButton" class="danger-button" type="button">关闭已选重复标签</button>
-            <button id="rescanDuplicatesButton" type="button">重新扫描</button>
-            <button id="cancelDuplicateReviewButton" type="button">取消</button>
-          </div>
-        </section>
+          <span id="duplicateReviewCount">0 个可关闭</span>
+        </div>
+        <p id="duplicateReviewHelp" class="helper-text duplicate-review-help">固定、当前、播放声音或正在跳转的标签不会关闭，其余默认保留最左侧标签。</p>
+        <p id="duplicateReviewResult" class="duplicate-review-result is-hidden" role="status" hidden></p>
+        <div id="duplicateReviewList" class="duplicate-review-list"></div>
+        <div class="review-actions">
+          <button id="closeSelectedDuplicatesButton" class="danger-button" type="button">关闭已选重复标签</button>
+          <button id="rescanDuplicatesButton" type="button">重新扫描</button>
+          <button id="cancelDuplicateReviewButton" type="button">取消</button>
+        </div>
       </section>
 
       <section id="moreToolsSection" class="more-tools-section is-hidden" aria-label="高级管理" hidden>
@@ -176,6 +177,11 @@
                     <span>目标分组名</span>
                     <input id="groupRuleTargetTitleInput" type="text" placeholder="例如：项目 A">
                     <small>用于创建分组标题，也会生成稳定的自定义分组标识。</small>
+                  </label>
+
+                  <label id="groupRuleTargetChoiceField" class="rule-field is-hidden" hidden>
+                    <span>选择要归入的同名分组</span>
+                    <select id="groupRuleTargetChoice" required disabled></select>
                   </label>
 
                   <label class="rule-field">

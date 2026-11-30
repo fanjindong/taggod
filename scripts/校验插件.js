@@ -92,7 +92,8 @@ assert.ok(!popupStructureHtmlContent.includes('performanceDiagnostics'));
 assert.strictEqual((popupStructureHtmlContent.match(/data-management-panel-button="/g) || []).length, 4);
 assert.strictEqual((popupStructureHtmlContent.match(/data-management-panel="/g) || []).length, 4);
 assert.strictEqual((popupStructureHtmlContent.match(/id="scanDuplicatesButton"/g) || []).length, 1);
-// 重复清理是当前窗口即时操作，应在首屏常用操作区内确认，避免把用户带到高级管理。
+// 搜索会隐藏常用操作区，重复确认面板须在它的外面。
+assert.match(popupStructureHtmlContent, /<\/section>\s*<section id="duplicateReviewSection"/);
 assert.ok(popupStructureHtmlContent.indexOf('id="duplicateReviewSection"') > popupStructureHtmlContent.indexOf('class="quick-action-area"'));
 assert.ok(popupStructureHtmlContent.indexOf('id="duplicateReviewSection"') < popupStructureHtmlContent.indexOf('id="moreToolsSection"'));
 assert.ok(popupStructureHtmlContent.includes('id="duplicateReviewHelp"'));
@@ -347,10 +348,11 @@ Object.assign(backgroundSandbox, {
       backgroundSandbox.TabGodGrouping.normalizeSettings(settings)
     );
   },
-  buildRecentlyClosedTabSnapshots(sessions, settings) {
+  buildRecentlyClosedTabSnapshots(sessions, settings, selectedResult) {
     return backgroundSandbox.buildRecentlyClosedTabSnapshotsFromNormalizedSettings(
       sessions,
-      backgroundSandbox.TabGodGrouping.normalizeSettings(settings)
+      backgroundSandbox.TabGodGrouping.normalizeSettings(settings),
+      selectedResult
     );
   },
   buildGroupSummaries(tabs, settings) {
@@ -359,14 +361,11 @@ Object.assign(backgroundSandbox, {
       backgroundSandbox.TabGodGrouping.normalizeSettings(settings)
     );
   },
-  reconcileCurrentWindowGroups(settings) {
-    return backgroundSandbox.reconcileCurrentWindowGroupsFromNormalizedSettings(
+  async reconcileCurrentWindowGroups(settings) {
+    return backgroundSandbox.reconcileWindowGroupsFromTabs(
+      (await backgroundSandbox.queryCurrentWindowTabs()).map((tab) => ({ windowId: 1, ...tab })),
       backgroundSandbox.TabGodGrouping.normalizeSettings(settings)
     );
-  },
-  shouldCreateNativeGroup(tabIds, settings) {
-    return Array.isArray(tabIds)
-      && tabIds.length >= backgroundSandbox.TabGodGrouping.normalizeSettings(settings).minTabsPerGroup;
   }
 });
 
@@ -390,7 +389,7 @@ assert.strictEqual(backgroundSandbox.getHostnameKey('不是有效网址'), '其�
 
 const recentlyClosedSnapshots = backgroundSandbox.buildRecentlyClosedTabSnapshots([
   {
-    lastModified: 1710000000000,
+    lastModified: 1710000000,
     tab: {
       sessionId: 'closed-tab-1',
       title: '关闭页面',
@@ -409,7 +408,7 @@ assert.strictEqual(recentlyClosedSnapshots[0].closedAt, 1710000000000);
 
 const recentlyClosedWindowSnapshots = backgroundSandbox.buildRecentlyClosedTabSnapshots([
   {
-    lastModified: 1710000000000,
+    lastModified: 1710000000,
     window: {
       sessionId: 'closed-window-1',
       tabs: [
@@ -426,7 +425,36 @@ assert.strictEqual(recentlyClosedWindowSnapshots.length, 1);
 assert.strictEqual(recentlyClosedWindowSnapshots[0].sessionId, 'closed-window-1');
 assert.strictEqual(recentlyClosedWindowSnapshots[0].groupKey, 'example.com');
 assert.strictEqual(recentlyClosedWindowSnapshots[0].restoreScope, 'window');
+assert.strictEqual(recentlyClosedWindowSnapshots[0].closedAt, 1710000000000);
 assert.ok(recentlyClosedWindowSnapshots[0].windowLabel.includes('1 个标签'));
+
+const closedSessionFixtures = [
+  { tab: { sessionId: 'single', url: 'https://closed.test/single' } },
+  { window: { sessionId: 'window', tabs: [
+    { url: 'https://closed.test/same' }, { url: 'https://closed.test/same' }
+  ] } }
+];
+const closedIds = (sessions) => Array.from(backgroundSandbox.buildRecentlyClosedTabSnapshots(sessions, {}), (tab) => tab.id);
+const originalClosedIds = closedIds(closedSessionFixtures);
+assert.strictEqual(new Set(originalClosedIds).size, 3);
+assert.deepStrictEqual(closedIds([{ tab: { sessionId: 'new' } }, ...closedSessionFixtures]).slice(1), originalClosedIds);
+const fullHistory = [
+  { window: { sessionId: 'large', tabs: Array.from({ length: 103 }, (_, i) => ({ title: String(i) })) } },
+  { tab: { sessionId: 'older', title: '仍可恢复的单页' } }
+];
+const limitedHistory = backgroundSandbox.buildRecentlyClosedTabSnapshots(fullHistory, {});
+assert.strictEqual(limitedHistory.length, 100);
+assert.strictEqual(limitedHistory.at(-1).id, 'closed-window-large-99');
+for (const selected of [{ id: 'closed-tab-older' }, { id: 'closed-window-large-102', windowTabIndex: 102 }]) {
+  const history = backgroundSandbox.buildRecentlyClosedTabSnapshots(fullHistory, {}, selected);
+  assert.strictEqual(history.length, 100);
+  assert.strictEqual(history.at(-1).id, selected.id);
+  assert.strictEqual(history.at(-1).windowTabIndex, selected.windowTabIndex);
+}
+assert.deepStrictEqual(
+  backgroundSandbox.buildRecentlyClosedTabSnapshots(fullHistory, {}, { id: 'closed-tab-expired' }),
+  limitedHistory
+);
 
 assert.strictEqual(backgroundSandbox.normalizeSettings({}).minTabsPerGroup, 2);
 assert.strictEqual(backgroundSandbox.normalizeSettings({ minTabsPerGroup: 3 }).minTabsPerGroup, 3);
@@ -764,9 +792,10 @@ assert.strictEqual(backgroundSandbox.doesRuleMatchTab(normalizedBoundaryRuleSett
 
 assert.strictEqual(matchedProjectGroup.minTabsPerGroup, 1);
 
-assert.strictEqual(backgroundSandbox.shouldCreateNativeGroup([1, 2], { minTabsPerGroup: 2 }), true);
-assert.strictEqual(backgroundSandbox.shouldCreateNativeGroup([1, 2], { minTabsPerGroup: 3 }), false);
-assert.strictEqual(backgroundSandbox.shouldCreateNativeGroup([1], { minTabsPerGroup: 1 }), true);
+const domainGroupInfos = [{ ruleId: '' }, { ruleId: '' }];
+assert.strictEqual(backgroundSandbox.shouldCreateNativeGroup(domainGroupInfos, backgroundSandbox.normalizeSettings({ minTabsPerGroup: 2 })), true);
+assert.strictEqual(backgroundSandbox.shouldCreateNativeGroup(domainGroupInfos, backgroundSandbox.normalizeSettings({ minTabsPerGroup: 3 })), false);
+assert.strictEqual(backgroundSandbox.shouldCreateNativeGroup(domainGroupInfos.slice(0, 1), backgroundSandbox.normalizeSettings({ minTabsPerGroup: 1 })), true);
 assert.strictEqual(backgroundSandbox.getShortGroupTitle('google.com'), 'google');
 assert.strictEqual(backgroundSandbox.getShortGroupTitle('example.com.cn'), 'example');
 assert.strictEqual(backgroundSandbox.getShortGroupTitle('localhost'), 'localhost');
@@ -1067,7 +1096,7 @@ const secondRuleOnlySnapshots = backgroundSandbox.buildTabSnapshots(
 assert.strictEqual(secondRuleOnlySnapshots[0].groupTitle, '标题一');
 const secondRuleOnlyClosedSnapshots = backgroundSandbox.buildRecentlyClosedTabSnapshots([
   {
-    lastModified: 1710000000000,
+    lastModified: 1710000000,
     tab: {
       sessionId: 'closed-same-target-two',
       title: sameTargetDifferentTitleTabs[1].title,
@@ -1179,6 +1208,20 @@ const laterMatchedDomainKeyThresholdSummaries = backgroundSandbox.buildGroupSumm
 assert.strictEqual(laterMatchedDomainKeyThresholdSummaries.length, 1);
 assert.strictEqual(laterMatchedDomainKeyThresholdSummaries[0].groupKey, 'github.com');
 assert.strictEqual(laterMatchedDomainKeyThresholdSummaries[0].title, '代码仓库');
+
+const overlappingThresholdSettings = backgroundSandbox.normalizeSettings({
+  minTabsPerGroup: 3,
+  groupRules: ['日报表', '报表'].map((value, index) => ({
+    id: `report-${index}`, name: value, targetTitle: '报表组',
+    minTabsPerGroup: index === 0 ? null : 1,
+    conditionTree: makeConditionTree([{ field: 'title', operator: 'contains', value }])
+  }))
+});
+const dailyReport = { id: 1, title: '日报表', url: 'https://report.test/', windowId: 1, groupId: -1, index: 0 };
+assert.strictEqual(backgroundSandbox.getResolvedGroupInfo(dailyReport, overlappingThresholdSettings).ruleId, 'report-0');
+assert.strictEqual(backgroundSandbox.buildGroupSummaries([dailyReport], overlappingThresholdSettings).length, 0);
+const weeklyReport = { ...dailyReport, id: 2, title: '周报表', index: 1 };
+assert.strictEqual(backgroundSandbox.buildGroupSummaries([dailyReport, weeklyReport], overlappingThresholdSettings).length, 1);
 
 const mixedRuleOrganizedTabs = backgroundSandbox.buildOrganizedTabs([
   { id: 471, title: '普通仓库', url: 'https://github.com/other-org/other', active: false, pinned: false, index: 0 },
@@ -1311,6 +1354,14 @@ assert.notStrictEqual(
   backgroundSandbox.normalizeUrlForDuplicate('https://example.com/a?ref=main'),
   backgroundSandbox.normalizeUrlForDuplicate('https://example.com/a?ref=release')
 );
+assert.strictEqual(
+  backgroundSandbox.normalizeUrlForDuplicate('https://example.com/a?%75tm_source=x&flag&file=%D6%D0&x=%2f&gclid=y#part'),
+  'https://example.com/a?flag&file=%D6%D0&x=%2f#part'
+);
+assert.strictEqual(
+  backgroundSandbox.normalizeUrlForDuplicate('data:text/plain,plan?utm_source=Jan'),
+  'data:text/plain,plan?utm_source=Jan'
+);
 
 const duplicateGroups = backgroundSandbox.buildDuplicateGroups(duplicateTabs);
 assert.strictEqual(duplicateGroups.length, 1);
@@ -1417,6 +1468,9 @@ const popupSandbox = {
       }
 
       return popupElements.get(id);
+    },
+    querySelector() {
+      return null;
     },
     querySelectorAll() {
       return [];
@@ -1529,6 +1583,7 @@ const popupSandbox = {
 vm.createContext(popupSandbox);
 vm.runInContext(groupingContent, popupSandbox, { filename: 'grouping.js' });
 vm.runInContext(fs.readFileSync(popupPath, 'utf8'), popupSandbox, { filename: 'popup.js' });
+assert.strictEqual(popupSandbox.formatRecentAccessTime(recentlyClosedSnapshots[0].closedAt, 1710000010000), '刚刚');
 
 async function assertPopupPaintBeforeBrowserDataContract() {
   const domContentLoaded = popupDocumentListeners.get('DOMContentLoaded');
@@ -1952,6 +2007,21 @@ for (const [name, tab, query, expectedScore] of multiSearchScoreCases) {
   assert.strictEqual(popupSandbox.getSearchMatchScore(tab, query), expectedScore, name);
 }
 
+const originalSubsequenceMatch = popupSandbox.isSubsequenceMatch;
+let weakMatchCalls = 0;
+popupSandbox.isSubsequenceMatch = (...args) => {
+  weakMatchCalls += 1;
+  return originalSubsequenceMatch(...args);
+};
+const reports = Array.from({ length: 500 }, (_, index) => ({
+  id: index, title: index === 0 ? 'Report' : `Report ${index}`, url: 'https://example.test/'
+}));
+const visibleReports = popupSandbox.getVisibleTabsFromState({ query: 'report', tabs: reports });
+popupSandbox.isSubsequenceMatch = originalSubsequenceMatch;
+assert.strictEqual(visibleReports.length, 100);
+assert.strictEqual(visibleReports[0].id, 0);
+assert.strictEqual(weakMatchCalls, 0);
+
 assert.ok(!popupStructureJsContent.includes('function getSearchWords'));
 assert.ok(!popupStructureJsContent.includes('function buildAcronymText'));
 assert.ok(!popupStructureJsContent.includes('function getTabSearchText'));
@@ -2282,6 +2352,17 @@ async function assertPopupSearchInteractionContract() {
 }
 
 assert.strictEqual(typeof popupSandbox.formatGroupRuleThresholdText, 'function');
+const summaryCondition = (value) => ({ type: 'condition', field: 'title', operator: 'contains', value });
+const summaryGroup = (logic, ...children) => ({ type: 'group', logic, children });
+const [conditionA, conditionB, conditionC] = ['A', 'B', 'C'].map(summaryCondition);
+assert.strictEqual(popupSandbox.formatConditionTreeSummary(summaryGroup('and', conditionA, summaryGroup('or', conditionB, conditionC))),
+  '标题包含 A 且 （标题包含 B 或 标题包含 C）');
+assert.strictEqual(popupSandbox.formatConditionTreeSummary(summaryGroup('or', summaryGroup('and', conditionA, conditionB), conditionC)),
+  '（标题包含 A 且 标题包含 B） 或 标题包含 C');
+assert.strictEqual(popupSandbox.formatConditionTreeSummary(summaryGroup('and', conditionA, summaryGroup('and', conditionB, conditionC))),
+  '标题包含 A 且 标题包含 B 且 标题包含 C');
+assert.strictEqual(popupSandbox.formatConditionTreeSummary(summaryGroup('and', summaryGroup('or', conditionA, conditionB))),
+  '标题包含 A 或 标题包含 B');
 assert.strictEqual(popupSandbox.formatGroupRuleThresholdText(null, 2), '使用全局阈值：至少 2 个标签');
 assert.strictEqual(popupSandbox.formatGroupRuleThresholdText(1, 2), '规则阈值：至少 1 个标签');
 assert.strictEqual(typeof popupSandbox.createDefaultGroupRuleDraft, 'function');
@@ -2473,6 +2554,10 @@ async function assertSearchSelectionStabilityContract() {
   const searchInput = document.getElementById('searchInput');
   press('ArrowDown');
   assert.strictEqual(selectedId(), 2);
+  const firstRow = list.children[0];
+  searchInput.listeners.input({ target: { value: 'Alpha ' } });
+  assert.strictEqual(list.children[0], firstRow);
+  assert.strictEqual(selectedId(), 2);
 
   for (const key of ['Enter', 'ArrowDown', 'ArrowUp']) {
     press(key, { isComposing: true, preventDefault() { assert.fail('选字操作不应被阻止'); } });
@@ -2480,16 +2565,58 @@ async function assertSearchSelectionStabilityContract() {
   assert.strictEqual(selectedId(), 2);
   assert.deepStrictEqual(openedIds, []);
 
-  const pendingClosed = sandbox.loadRecentlyClosedTabs();
-  resolveClosedResults({ ok: true, payload: { recentlyClosedTabs: [{
+  const historyRow = {
     id: 'closed-alpha', resultType: 'recentlyClosed', sessionId: 'alpha-session',
     title: 'Alpha', url: 'https://example.test/closed'
-  }] } });
+  };
+  const pendingClosed = sandbox.loadRecentlyClosedTabs();
+  resolveClosedResults({ ok: true, payload: { recentlyClosedTabs: [historyRow] } });
   await pendingClosed;
   assert.strictEqual(vm.runInContext('state.visibleTabs[0].id', sandbox), 'closed-alpha');
   assert.strictEqual(selectedId(), 2, '关闭记录补入后应保留用户选择');
   press('Enter');
   assert.deepStrictEqual(openedIds, [2]);
+
+  sandbox.selectSearchResult(0, true);
+  sandbox.invalidateRecentlyClosedTabs();
+  assert.strictEqual(selectedId(), undefined);
+  assert.strictEqual(document.activeElement, list);
+  press('Enter');
+  assert.deepStrictEqual(openedIds, [2], '刷新期间不能回车打开别的页面');
+  const interimRows = Array.from(list.children);
+  searchInput.listeners.input({ target: { value: ' ＡLPHA  ' } });
+  assert.ok(interimRows.every((row, i) => row === list.children[i]));
+  resolveClosedResults({ ok: true, payload: { recentlyClosedTabs: [historyRow] } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.strictEqual(selectedId(), historyRow.id);
+  assert.strictEqual(document.activeElement.parentElement.dataset.tabId, historyRow.id);
+  press('Enter');
+  assert.deepStrictEqual(openedIds, [2, historyRow.id]);
+
+  sandbox.invalidateRecentlyClosedTabs();
+  resolveClosedResults({ ok: false, error: '无法读取历史记录' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.strictEqual(selectedId(), undefined);
+  assert.match(document.getElementById('statusText').textContent, /暂时无法读取最近关闭记录/);
+  press('Enter');
+  assert.deepStrictEqual(openedIds, [2, historyRow.id], '读取失败不能把回车目标换成相邻项');
+
+  sandbox.invalidateRecentlyClosedTabs();
+  resolveClosedResults({ ok: true, payload: { recentlyClosedTabs: [] } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.strictEqual(selectedId(), 1, '目标会话过期后选择相邻项');
+  vm.runInContext('state.recentlyClosedTabsLoaded = false;', sandbox);
+  const nextClosed = sandbox.loadRecentlyClosedTabs();
+  resolveClosedResults({ ok: true, payload: { recentlyClosedTabs: [historyRow] } });
+  await nextClosed;
+  sandbox.selectSearchResult(0, false);
+  sandbox.invalidateRecentlyClosedTabs();
+  press('ArrowDown');
+  assert.strictEqual(selectedId(), 1);
+  resolveClosedResults({ ok: true, payload: { recentlyClosedTabs: [historyRow] } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.strictEqual(selectedId(), 1, '刷新时另选的页面应优先');
+  sandbox.selectSearchResult(2, true);
 
   // 聚焦关闭按钮后补入其他窗口页面，重建列表也应恢复同一页面的关闭按钮焦点。
   list.querySelector('.is-selected .quick-result-close-button').focus();
@@ -2528,12 +2655,151 @@ async function assertSearchSelectionStabilityContract() {
   searchInput.listeners.input({ target: { value: 'alpha' } });
   sandbox.selectSearchResult(3, true);
   assert.strictEqual(selectedId(), 3);
-  vm.runInContext('state.tabs = state.tabs.filter((tab) => tab.id !== 3); renderTabs();', sandbox);
+  vm.runInContext('state.currentWindowId = 1;', sandbox);
+  let releaseOldOverview;
+  sandbox.sendMessage = () => new Promise((resolve) => { releaseOldOverview = resolve; });
+  const oldOverview = sandbox.loadDuplicateOverview();
+  sandbox.sendMessage = async (action, payload) => {
+    if (action === 'close-search-result-tab') {
+      if (payload.tabId === 3 && payload.expectedUrl === 'https://example.test/three') {
+        return { changedTab: { id: 3, windowId: 1, title: 'Alpha 新页面', url: 'https://example.test/changed' } };
+      }
+      if (payload.tabId === 3) {
+        assert.strictEqual(payload.expectedUrl, 'https://example.test/changed');
+      }
+      return { closedTabId: payload.tabId };
+    }
+    assert.strictEqual(action, 'get-duplicate-overview');
+    assert.strictEqual(payload.windowId, 1);
+    return { duplicateCount: 1 };
+  };
+  const closeButton = list.querySelector('.is-selected .quick-result-close-button');
+  await closeButton.listeners.click({ currentTarget: closeButton, stopPropagation() {} });
+  assert.strictEqual(vm.runInContext('state.tabs.find(t => t.id === 3).title', sandbox), 'Alpha 新页面');
+  assert.strictEqual(vm.runInContext('state.closedTabIds.has(3)', sandbox), false);
+  assert.strictEqual(selectedId(), 3);
+  const refreshedCloseButton = list.querySelector('.is-selected .quick-result-close-button');
+  await refreshedCloseButton.listeners.click({ currentTarget: refreshedCloseButton, stopPropagation() {} });
   assert.strictEqual(selectedId(), 2, '末项消失后应选择相邻项，不能循环到第一项');
   assert.strictEqual(document.activeElement.parentElement.dataset.tabId, '2');
+  releaseOldOverview({ duplicateCount: 2 });
+  await oldOverview;
+  assert.strictEqual(document.getElementById('quickStatusText').textContent, '3 个标签 · 2 个窗口');
+  assert.strictEqual(document.getElementById('duplicateHintText').textContent, '1 个重复');
+  sandbox.loadAllTabsAfterInitialRender(vm.runInContext('state.loadVersion', sandbox));
+  await timers.shift()();
+  assert.strictEqual(vm.runInContext('state.tabs.some((tab) => tab.id === 3)', sandbox), false);
+  await sandbox.closeSearchResultTab(vm.runInContext('state.tabs.find((tab) => tab.id === 4)', sandbox));
+  assert.strictEqual(document.getElementById('quickStatusText').textContent, '2 个标签 · 1 个窗口');
   vm.runInContext('state.tabs = []; renderTabs();', sandbox);
   assert.strictEqual(selectedId(), undefined);
   assert.strictEqual(document.activeElement, list);
+
+  const searchState = vm.runInContext('state', sandbox);
+  searchState.tabs = Array.from({ length: 99 }, (_, i) => ({ id: i + 100, title: 'Alpha', url: 'https://open.test/' + i }));
+  searchState.recentlyClosedTabs = [historyRow];
+  searchState.recentlyClosedTabsLoaded = true;
+  sandbox.renderTabs();
+  sandbox.selectSearchResult(99, false);
+  sandbox.sendMessage = async (action, payload) => {
+    assert.strictEqual(action, 'get-recently-closed-tabs');
+    assert.strictEqual(payload.selectedResult.id, historyRow.id);
+    return { recentlyClosedTabs: [
+      { ...historyRow, id: 'closed-newer', url: 'https://history.test/new', closedAt: 200 }, historyRow
+    ] };
+  };
+  sandbox.invalidateRecentlyClosedTabs();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.strictEqual(searchState.visibleTabs.length, 100);
+  assert.strictEqual(searchState.selectedIndex, 99);
+  press('Enter');
+  assert.strictEqual(openedIds.at(-1), historyRow.id, '第 100 条被新记录挤出时仍应恢复原页');
+}
+
+async function assertPopupRuleAndDuplicateReviewUpdates() {
+  const elements = new Map();
+  const document = {
+    addEventListener() {}, querySelectorAll() { return []; }, querySelector() { return null; },
+    createElement: createPopupTestElement,
+    getElementById(id) {
+      if (!elements.has(id)) {
+        elements.set(id, createPopupTestElement());
+      }
+      return elements.get(id);
+    }
+  };
+  const tabs = [
+    { id: 1, windowId: 7, url: 'https://a.example.test', title: '项目一', lastAccessed: 100 },
+    { id: 2, windowId: 7, url: 'https://b.example.test', title: '项目二' },
+    { id: 3, windowId: 8, url: 'https://other.test', title: '项目三' }
+  ];
+  const oldSettings = backgroundSandbox.normalizeSettings({ groupRules: [{
+    id: 'project', name: '项目规则', targetTitle: '旧组',
+    conditionTree: makeConditionTree([{ field: 'title', operator: 'contains', value: '项目' }])
+  }] });
+  const settings = backgroundSandbox.normalizeSettings({ minTabsPerGroup: 2 });
+  const sandbox = { URL, document, chrome: { tabs: { query: async () => tabs } } };
+  vm.createContext(sandbox);
+  vm.runInContext(groupingContent, sandbox);
+  vm.runInContext(popupJsContent, sandbox);
+  Object.assign(vm.runInContext('state', sandbox), {
+    currentWindowId: 7, settings: oldSettings, recentlyClosedTabsLoaded: true,
+    tabs: sandbox.buildPopupTabSnapshots(tabs, { currentWindowId: 7, normalizedSettings: oldSettings }),
+    groups: [{ groupKey: 'custom:旧组', title: '旧组' }]
+  });
+  sandbox.sendMessage = async (action, payload) => {
+    if (action === 'delete-group-rule') {
+      return { rule: oldSettings.groupRules[0], settings };
+    }
+    assert.strictEqual(action, 'get-management-state');
+    assert.strictEqual(payload.windowId, 7);
+    return { settings, groups: backgroundSandbox.buildGroupSummaries(tabs.filter((tab) => tab.windowId === 7), settings) };
+  };
+  await sandbox.applyGroupRuleMutationWithoutReload('delete-group-rule', { ruleId: 'project' });
+  const state = vm.runInContext('state', sandbox);
+  assert.deepStrictEqual(Array.from(state.groups, (group) => group.groupKey), ['example.test']);
+  assert.deepStrictEqual(Array.from(state.tabs, (tab) => tab.groupKey), ['example.test', 'example.test', 'other.test']);
+  assert.strictEqual(state.tabs[0].lastAccessedAt, 100);
+  assert.strictEqual(state.tabs[2].isCurrentWindow, false);
+  assert.strictEqual(state.recentlyClosedTabsLoaded, false);
+
+  state.settings.groupRules = [
+    { name: '文档', targetTitle: '工作', targetGroupKey: 'custom:工作', enabled: true },
+    { name: '表格', targetTitle: '工作', targetGroupKey: 'custom:工作#2', enabled: true }
+  ];
+  const choice = document.getElementById('groupRuleTargetChoice');
+  const choices = [];
+  choice.appendChild = (option) => choices.push([option.value, option.textContent]);
+  sandbox.renderRuleGroupChoices('工作');
+  assert.strictEqual(choice.disabled, false);
+  assert.strictEqual(choice.value, '');
+  assert.deepStrictEqual(choices, [
+    ['', '请选择分组'], ['custom:工作', '文档（custom:工作）'], ['custom:工作#2', '表格（custom:工作#2）']
+  ]);
+  sandbox.renderRuleGroupChoices('新组');
+  assert.strictEqual(choice.disabled, true);
+  assert.strictEqual(document.getElementById('groupRuleTargetChoiceField').hidden, true);
+
+  const review = document.getElementById('duplicateReviewList');
+  const checkbox = createPopupTestElement();
+  checkbox.dataset.duplicateKey = 'a';
+  let toggleCheckbox;
+  checkbox.addEventListener = (event, listener) => { toggleCheckbox = listener; };
+  review.querySelectorAll = () => [checkbox];
+  let rowsRendered = 0;
+  review.appendChild = () => { rowsRendered += 1; };
+  Object.assign(state.duplicateReview, {
+    visible: true, groups: [{ duplicateKey: 'a', closeCount: 2 }, { duplicateKey: 'b', closeCount: 1 }],
+    selectedGroupKeys: new Set(['a', 'b'])
+  });
+  sandbox.renderDuplicateReview();
+  checkbox.checked = false;
+  toggleCheckbox();
+  assert.strictEqual(document.getElementById('closeSelectedDuplicatesButton').textContent, '关闭已选 1 个');
+  checkbox.checked = true;
+  toggleCheckbox();
+  assert.strictEqual(document.getElementById('closeSelectedDuplicatesButton').textContent, '关闭已选 3 个');
+  assert.strictEqual(rowsRendered, 2);
 }
 
 async function assertOrganizeMinimalWritesContract() {
@@ -2546,6 +2812,8 @@ async function assertOrganizeMinimalWritesContract() {
   let focusedWindowId = 1;
   let failMoveId = null;
   let failGrouping = false;
+  let failGroupReadId = null;
+  let failGroupUpdateId = null;
   let nextGroupId = 100;
   const sandbox = { URL, chrome: {
     runtime: { onMessage: { addListener() {} } },
@@ -2554,29 +2822,54 @@ async function assertOrganizeMinimalWritesContract() {
       async setBadgeText({ text }) { badges.push(text); },
       async setBadgeBackgroundColor() {}
     },
+    windows: { getCurrent: async () => ({ id: focusedWindowId }) },
     storage: { local: { get: async () => ({ 'tabgod.settings': settings }) } },
     tabs: {
       async query(query) {
         queries.push({ ...query });
         return tabs.filter((tab) => tab.windowId === (query.currentWindow ? focusedWindowId : query.windowId))
+          .filter((tab) => query.groupId === undefined || tab.groupId === query.groupId)
           .map((tab) => ({ ...tab }));
+      },
+      async get(id) {
+        const tab = tabs.find((item) => item.id === id);
+        if (!tab) {
+          throw new Error('标签已关闭');
+        }
+        return { ...tab };
       },
       async move(id, { index }) {
         writes.push(['move', id, index]);
         focusedWindowId = 2;
-        if (id === failMoveId) throw new Error('正在拖动标签');
+        if (id === failMoveId) {
+          throw new Error('正在拖动标签');
+        }
         const position = tabs.findIndex((tab) => tab.id === id);
         const [tab] = tabs.splice(position, 1);
         tabs.splice(index, 0, tab);
         tabs.filter((item) => item.windowId === 1).forEach((item, i) => { item.index = i; });
         return { ...tab };
       },
-      async group({ tabIds }) {
+      async group({ tabIds, createProperties, groupId }) {
+        if (groupId !== undefined) {
+          writes.push(['add-to-group', groupId, ...tabIds]);
+          assert.ok(groups.has(groupId));
+          assert.strictEqual(createProperties, undefined);
+          tabs.filter((tab) => tabIds.includes(tab.id)).forEach((tab) => {
+            tab.groupId = groupId;
+          });
+          return groupId;
+        }
         writes.push(['group', ...tabIds]);
-        if (failGrouping) throw new Error('创建分组失败');
+        if (failGrouping) {
+          throw new Error('创建分组失败');
+        }
         const id = nextGroupId++;
-        tabs.filter((tab) => tabIds.includes(tab.id)).forEach((tab) => { tab.groupId = id; });
-        groups.set(id, { id, title: '', color: 'grey' });
+        tabs.filter((tab) => tabIds.includes(tab.id)).forEach((tab) => {
+          tab.groupId = id;
+          tab.windowId = createProperties?.windowId ?? focusedWindowId;
+        });
+        groups.set(id, { id, windowId: createProperties.windowId, title: '', color: 'grey' });
         return id;
       },
       async ungroup(tabIds) {
@@ -2585,9 +2878,17 @@ async function assertOrganizeMinimalWritesContract() {
       }
     },
     tabGroups: {
-      async get(id) { return { ...groups.get(id) }; },
+      async get(id) {
+        if (id === failGroupReadId) {
+          throw new Error('分组已消失');
+        }
+        return { ...groups.get(id) };
+      },
       async update(id, properties) {
         writes.push(['update', id, { ...properties }]);
+        if (id === failGroupUpdateId) {
+          throw new Error('分组更新失败');
+        }
         Object.assign(groups.get(id), properties);
       }
     }
@@ -2604,7 +2905,7 @@ async function assertOrganizeMinimalWritesContract() {
     writes.length = 0;
     queries.length = 0;
   };
-  groups.set(10, { id: 10, title: 'example', color: 'blue', collapsed: true });
+  groups.set(10, { id: 10, windowId: 1, title: 'example', color: 'blue', collapsed: true });
   setTabs([tab(1, 'fixed.test', -1, true), tab(2, 'b.example.com', 10), tab(3, 'a.example.com', 10)]);
   // 另一窗口在整理期间变为活动窗口，不能改变后续分组的操作范围。
   tabs.push({ ...tab(9, 'foreign.test'), windowId: 2, index: 0 });
@@ -2614,7 +2915,7 @@ async function assertOrganizeMinimalWritesContract() {
   assert.strictEqual(first.movedCount, 1);
   assert.strictEqual(first.unchangedCount, 2);
   assert.strictEqual(first.failedMoveCount, 0);
-  assert.deepStrictEqual(queries, [{ currentWindow: true }, { windowId: 1 }]);
+  assert.deepStrictEqual(queries, [{ windowId: 1 }, { windowId: 1 }, { windowId: 1, groupId: 10 }]);
   assert.strictEqual(groups.get(10).collapsed, true);
 
   focusedWindowId = 1;
@@ -2635,11 +2936,15 @@ async function assertOrganizeMinimalWritesContract() {
   await sandbox.organizeTabs();
   assert.deepStrictEqual(writes, [['update', 10, { title: 'example', color: 'blue' }]]);
 
-  // 多次移动会改变尚未处理的标签位置；同时覆盖新建分组后的再次整理。
+  // 弹窗发出的窗口编号在后台收到消息时仍然有效，即使焦点已切到另一窗口。
   setTabs([tab(11, 'a.alpha.com'), tab(12, 'b.beta.com'), tab(13, 'b.alpha.com'), tab(14, 'a.beta.com')]);
-  const regrouped = await sandbox.organizeTabs();
-  assert.deepStrictEqual(tabs.map((item) => item.id), [11, 13, 14, 12]);
-  assert.strictEqual(regrouped.movedCount, 2);
+  tabs.push({ ...tab(19, 'foreign.test'), windowId: 2, index: 0 });
+  focusedWindowId = 2;
+  const regrouped = await sandbox.handleMessage({ action: 'organize-tabs', windowId: 1 });
+  assert.ok(queries.every((query) => query.windowId === 1));
+  assert.deepStrictEqual(tabs.filter((item) => item.windowId === 1).map((item) => item.id), [11, 13, 14, 12]);
+  assert.deepStrictEqual(tabs.filter((item) => item.windowId === 2).map((item) => item.id), [19]);
+  assert.strictEqual(regrouped.movedCount, 1);
   assert.strictEqual(regrouped.groupCount, 2);
   focusedWindowId = 1;
   writes.length = 0;
@@ -2655,6 +2960,28 @@ async function assertOrganizeMinimalWritesContract() {
   assert.deepStrictEqual(writes, []);
 
   settings = { minTabsPerGroup: 2 };
+  const orderedTabs = Array.from({ length: 100 }, (_, i) => tab(i + 1, `s${String(i).padStart(3, '0')}.example.com`, 10));
+  setTabs([orderedTabs.at(-1), ...orderedTabs.slice(0, -1)]);
+  const rotation = await sandbox.organizeTabs();
+  assert.deepStrictEqual(writes, [['move', 100, 99]]);
+  assert.strictEqual(rotation.unchangedCount, 99);
+  assert.deepStrictEqual(tabs.map((item) => item.id), orderedTabs.map((item) => item.id));
+
+  setTabs([tab(101, 'a.example.com'), ...orderedTabs]);
+  const extended = await sandbox.organizeTabs();
+  assert.deepStrictEqual(writes, [['add-to-group', 10, 101]]);
+  assert.strictEqual(extended.groupCount, 0);
+  assert.strictEqual(extended.updatedGroupCount, 1);
+  assert.strictEqual(groups.get(10).collapsed, true);
+  assert.ok(popupSandbox.formatActionResult('organize-tabs', extended).includes('更新 1 个分组'));
+  writes.length = 0;
+  await sandbox.organizeTabs();
+  assert.deepStrictEqual(writes, []);
+
+  const overlap = await sandbox.reconcileWindowGroupsFromTabs([dailyReport], overlappingThresholdSettings);
+  assert.strictEqual(overlap.groupedCount, 0);
+  assert.deepStrictEqual(writes, []);
+
   setTabs([tab(1, 'fixed.test', -1, true), tab(2, 'z.example.com', 10), tab(3, 'b.example.com', 10), tab(4, 'a.example.com', 10)]);
   failMoveId = 4;
   const partial = await sandbox.handleCommand('organize-tabs');
@@ -2662,7 +2989,8 @@ async function assertOrganizeMinimalWritesContract() {
   assert.strictEqual(partial.result.failedMoveCount, 1);
   assert.strictEqual(partial.result.movedCount, 1);
   assert.strictEqual(partial.result.unchangedCount, 2);
-  assert.deepStrictEqual(writes, [['move', 4, 1], ['move', 2, 3]]);
+  assert.deepStrictEqual(writes.filter(([, id]) => id === 4), [['move', 4, 1]]);
+  assert.deepStrictEqual(tabs.filter((item) => item.id !== 4).map((item) => item.id), [1, 3, 2]);
   assert.ok(queries.slice(1).every((query) => query.windowId === 1));
   assert.strictEqual(badges.at(-1), '!');
   assert.ok(popupSandbox.formatActionResult('organize-tabs', partial.result).includes('1 个标签未能移动'));
@@ -2675,6 +3003,90 @@ async function assertOrganizeMinimalWritesContract() {
   assert.strictEqual(groupFailure.result.failedGroupCount, 1);
   assert.strictEqual(badges.at(-1), '!');
   assert.ok(popupSandbox.formatActionResult('organize-tabs', groupFailure.result).includes('分组调整失败'));
+
+  failGrouping = false;
+  failGroupReadId = 80;
+  failGroupUpdateId = 81;
+  groups.set(81, { windowId: 1, title: '旧标题', color: 'grey' });
+  setTabs([tab(1, 'a.test', 80), tab(2, 'a.test', 80), tab(3, 'b.test', 81), tab(4, 'b.test', 81),
+    tab(5, 'c.test'), tab(6, 'c.test')]);
+  const partialGroups = await sandbox.organizeTabs();
+  assert.strictEqual(partialGroups.failedGroupCount, 2);
+  assert.strictEqual(partialGroups.groupCount, 1);
+  assert.strictEqual(groups.get(nextGroupId - 1).title, 'c');
+
+  // 读到排序快照后把待移动标签拖到另一个窗口，写入前须跳过它。
+  setTabs([tab(21, 'z.example.com'), tab(22, 'a.example.com'), tab(23, 'b.example.com')]);
+  const getTab = sandbox.chrome.tabs.get;
+  sandbox.chrome.tabs.get = async (id) => {
+    if (id === 21) {
+      tabs.find((item) => item.id === id).windowId = 2;
+    }
+    return getTab(id);
+  };
+  await sandbox.organizeTabs(1);
+  assert.ok(!writes.some(([kind, id]) => kind === 'move' && id === 21));
+  assert.strictEqual(tabs.find((item) => item.id === 21).windowId, 2);
+  sandbox.chrome.tabs.get = getTab;
+
+  // 第一组完成后移走第二组的一员，剩下的一页低于阈值，两页都不应被建组。
+  setTabs([tab(31, 'a.test'), tab(32, 'a.test'), tab(33, 'b.test'), tab(34, 'b.test')]);
+  const groupTabs = sandbox.chrome.tabs.group;
+  sandbox.chrome.tabs.group = async (request) => {
+    const id = await groupTabs(request);
+    if (request.tabIds.includes(31)) {
+      tabs.find((item) => item.id === 34).windowId = 2;
+    }
+    return id;
+  };
+  const remaining = await sandbox.organizeTabs(1);
+  assert.strictEqual(remaining.groupCount, 1);
+  assert.deepStrictEqual(tabs.slice(2).map((item) => [item.windowId, item.groupId]), [[1, -1], [2, -1]]);
+  sandbox.chrome.tabs.group = groupTabs;
+
+  // 两次保存都已写入时，后一次调整仍需等前一次建组完成，再按新阈值解组。
+  setTabs([tab(41, 'one.test'), tab(42, 'one.test')]);
+  let releaseGroup;
+  const firstGroupStarted = new Promise((started) => {
+    sandbox.chrome.tabs.group = async (request) => {
+      await new Promise((resolve) => {
+        releaseGroup = resolve;
+        started();
+      });
+      return groupTabs(request);
+    };
+  });
+  sandbox.chrome.storage.local.set = async (values) => { settings = values['tabgod.settings']; };
+  const saveThreshold = (value) => sandbox.handleMessage({
+    action: 'update-settings', windowId: 1, settings: { minTabsPerGroup: value }
+  });
+  const firstSave = saveThreshold(2);
+  await firstGroupStarted;
+  const lastSave = saveThreshold(3);
+  let otherWindowDone = false;
+  const otherWindow = sandbox.organizeTabs(2).then(() => { otherWindowDone = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.strictEqual(settings.minTabsPerGroup, 3);
+  assert.strictEqual(otherWindowDone, true, '其他窗口可以在本窗口等待建组期间完成整理');
+  releaseGroup();
+  const [firstResult, lastResult] = await Promise.all([firstSave, lastSave]);
+  await otherWindow;
+  assert.strictEqual(firstResult.groupedCount, 1);
+  assert.strictEqual(lastResult.ungroupedTabCount, 2);
+  assert.ok(tabs.every((item) => item.groupId === -1));
+
+  // 旧弹窗定位窗口较慢时，后到的新弹窗保存不应颠倒落盘与分组的先后次序。
+  sandbox.chrome.tabs.group = groupTabs;
+  let resolveWindow;
+  sandbox.chrome.windows.getCurrent = () => new Promise((resolve) => { resolveWindow = resolve; });
+  const legacySave = sandbox.handleMessage({ action: 'update-settings', settings: { minTabsPerGroup: 2 } });
+  const newerSave = saveThreshold(3);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.strictEqual(settings.minTabsPerGroup, 2, '配置可以在原窗口定位完成前保存');
+  resolveWindow({ id: 1 });
+  await Promise.all([legacySave, newerSave]);
+  assert.strictEqual(settings.minTabsPerGroup, 3);
+  assert.ok(tabs.every((item) => item.groupId === -1));
 }
 
 async function assertManagementStateContract() {
@@ -2729,12 +3141,13 @@ async function runAsyncChecks() {
   await assertPopupUnifiedSearchStateContract();
   await assertPopupSearchInteractionContract();
   await assertSearchSelectionStabilityContract();
+  await assertPopupRuleAndDuplicateReviewUpdates();
   await assertOrganizeMinimalWritesContract();
 
   const organizeWorkflowTabs = batchNormalizationTabs.slice(0, 12).map((tab) => Object.assign({}, tab, {
-    groupId: -1
+    windowId: 1, groupId: -1
   }));
-  backgroundSandbox.queryCurrentWindowTabs = async () => organizeWorkflowTabs;
+  backgroundSandbox.chrome.windows = { getCurrent: async () => ({ id: 1 }) };
   backgroundSandbox.chrome.storage = {
     local: {
       get: async () => ({
@@ -2742,7 +3155,15 @@ async function runAsyncChecks() {
       })
     }
   };
+  backgroundSandbox.chrome.sessions = {
+    getRecentlyClosed: async () => {
+      throw new Error('无法读取历史记录');
+    }
+  };
+  await assert.rejects(() => backgroundSandbox.handleMessage({ action: 'get-recently-closed-tabs' }), /无法读取历史记录/);
   backgroundSandbox.chrome.tabs = {
+    query: async () => organizeWorkflowTabs,
+    get: async (id) => organizeWorkflowTabs.find((tab) => tab.id === id),
     move: async () => {},
     group: async () => null,
     ungroup: async () => {}
@@ -2766,12 +3187,12 @@ async function runAsyncChecks() {
   assert.ok(backgroundBadgeCalls.some((call) => call.type === 'text' && call.options.text === ''));
 
   backgroundBadgeCalls.length = 0;
-  const originalCommandQuery = backgroundSandbox.queryCurrentWindowTabs;
-  backgroundSandbox.queryCurrentWindowTabs = async () => {
+  const originalCommandQuery = backgroundSandbox.chrome.tabs.query;
+  backgroundSandbox.chrome.tabs.query = async () => {
     throw new Error('模拟读取当前窗口失败');
   };
   const failedOrganizeCommandResult = await backgroundSandbox.handleCommand('organize-tabs');
-  backgroundSandbox.queryCurrentWindowTabs = originalCommandQuery;
+  backgroundSandbox.chrome.tabs.query = originalCommandQuery;
   assert.strictEqual(failedOrganizeCommandResult.success, false);
   assert.ok(backgroundBadgeCalls.some((call) => call.type === 'text' && call.options.text === '!'));
 
@@ -2780,6 +3201,30 @@ async function runAsyncChecks() {
   assert.strictEqual(unknownCommandResult.handled, false);
   assert.strictEqual(backgroundBadgeCalls.length, 0);
   assert.strictEqual(backgroundCommandListeners.length, 1);
+  const originalHandleCommand = backgroundSandbox.handleCommand;
+  let shortcutWindowId;
+  backgroundSandbox.handleCommand = (command, windowId) => {
+    shortcutWindowId = windowId;
+  };
+  backgroundCommandListeners[0]('organize-tabs', { windowId: 42 });
+  backgroundSandbox.handleCommand = originalHandleCommand;
+  assert.strictEqual(shortcutWindowId, 42);
+
+  const priorWindowId = vm.runInContext('state.currentWindowId', popupSandbox);
+  const priorTimer = popupSandbox.window.setTimeout;
+  popupSandbox.window.setTimeout = () => 0;
+  popupSandbox.chrome.windows = { getCurrent: async () => ({ id: 43 }) };
+  try {
+    for (const [windowId, expected] of [[42, 42], [null, 43]]) {
+      vm.runInContext(`state.currentWindowId = ${windowId};`, popupSandbox);
+      assert.ok(await popupSandbox.runAction('organize-tabs', {}, { refresh: false }));
+      assert.deepStrictEqual({ ...popupChromeCalls.messages.at(-1) }, { action: 'organize-tabs', windowId: expected });
+    }
+  } finally {
+    vm.runInContext(`state.currentWindowId = ${priorWindowId};`, popupSandbox);
+    popupSandbox.window.setTimeout = priorTimer;
+    delete popupSandbox.chrome.windows;
+  }
 
   backgroundSandbox.queryCurrentWindowTabs = async () => [
     { id: 201, title: '当前窗口页面', url: 'https://current.example.com/a', active: true, pinned: false, index: 0 }
@@ -2838,6 +3283,17 @@ async function runAsyncChecks() {
   assert.strictEqual(duplicateCloseQueryCount, 1);
   assert.strictEqual(duplicateCloseTabs.has(305), true);
 
+  // 这两个 GBK 文件名分别为“中”和“文”，只有同一文件的追踪链接可以关闭。
+  for (const [id, query] of [[311, 'file=%D6%D0'], [312, 'file=%CE%C4'], [313, 'file=%D6%D0&utm_source=mail']]) {
+    duplicateCloseTabs.set(id, { id, index: id, windowId: 32, url: `https://example.test/download?${query}` });
+  }
+  const fileScan = await backgroundSandbox.handleMessage({ action: 'scan-duplicates', windowId: 32 });
+  assert.strictEqual(fileScan.groups.length, 1);
+  assert.deepStrictEqual(Array.from(fileScan.groups[0].closeTabIds), [313]);
+  const fileClose = await backgroundSandbox.handleMessage({ action: 'close-selected-duplicates', windowId: 32, groups: fileScan.groups });
+  assert.strictEqual(fileClose.closedCount, 1);
+  assert.deepStrictEqual(duplicateCloseRemovedIds, [304, 313]);
+
   backgroundSandbox.chrome.tabs = {
     query: async () => [],
     get: async () => {
@@ -2880,6 +3336,17 @@ async function runAsyncChecks() {
     failedCount: 0
   });
   assert.strictEqual(pendingKeeperRemoveCount, 0);
+
+  const pendingScan = await backgroundSandbox.scanDuplicateTabs(31);
+  assert.strictEqual(pendingScan.groups[0].keepTabId, 502);
+  assert.deepStrictEqual(Array.from(pendingScan.groups[0].closeTabIds), [503]);
+  const stableCopies = await backgroundSandbox.closeSelectedDuplicateTabs(31, pendingScan.groups);
+  assert.deepStrictEqual({ ...stableCopies }, { closedCount: 1, skippedCount: 0, failedCount: 0 });
+  backgroundSandbox.chrome.tabs.get = async (tabId) => tabId === 502
+    ? { ...pendingKeeperTabs.get(502), pendingUrl: 'https://example.com/next' } : pendingKeeperTabs.get(tabId);
+  const keeperStartedNavigation = await backgroundSandbox.closeSelectedDuplicateTabs(31, pendingScan.groups);
+  assert.strictEqual(keeperStartedNavigation.skippedCount, 1);
+  assert.strictEqual(pendingKeeperRemoveCount, 1);
 
   const missingTargetTabs = new Map([
     [601, { id: 601, url: 'https://example.com/missing', windowId: 31, active: false, pinned: false, audible: false, index: 0 }],
@@ -2941,7 +3408,15 @@ async function runAsyncChecks() {
     closeSearchResultTabs.delete(tabId);
   };
 
-  const closeSearchResult = await backgroundSandbox.closeSearchResultTab(101);
+  await assert.rejects(() => backgroundSandbox.handleMessage({ action: 'close-search-result-tab', tabId: 101 }), /刷新搜索结果/);
+  const changed = await backgroundSandbox.closeSearchResultTab(101, 'https://example.com/old');
+  assert.strictEqual(changed.changedTab.url, 'https://example.com/a');
+  closeSearchResultTabs.get(101).pendingUrl = 'https://example.com/next';
+  const pending = await backgroundSandbox.closeSearchResultTab(101, 'https://example.com/a');
+  assert.strictEqual(pending.changedTab.pendingUrl, 'https://example.com/next');
+  assert.deepStrictEqual(closeSearchResultRemovedIds, []);
+  delete closeSearchResultTabs.get(101).pendingUrl;
+  const closeSearchResult = await backgroundSandbox.closeSearchResultTab(101, 'https://example.com/a');
   assert.deepStrictEqual({ ...closeSearchResult }, {
     closedTabId: 101,
     title: '普通页面',
@@ -2954,23 +3429,23 @@ async function runAsyncChecks() {
     /目标标签无效/
   );
   await assert.rejects(
-    () => backgroundSandbox.closeSearchResultTab(999),
+    () => backgroundSandbox.closeSearchResultTab(999, 'https://example.com/missing'),
     /关闭失败，标签可能已经不存在/
   );
   await assert.rejects(
-    () => backgroundSandbox.closeSearchResultTab(102),
+    () => backgroundSandbox.closeSearchResultTab(102, 'https://example.com/pinned'),
     /该标签受保护，未关闭/
   );
   await assert.rejects(
-    () => backgroundSandbox.closeSearchResultTab(103),
+    () => backgroundSandbox.closeSearchResultTab(103, 'https://example.com/current'),
     /该标签受保护，未关闭/
   );
   await assert.rejects(
-    () => backgroundSandbox.closeSearchResultTab(104),
+    () => backgroundSandbox.closeSearchResultTab(104, 'https://example.com/audio'),
     /该标签受保护，未关闭/
   );
 
-  const otherWindowActiveResult = await backgroundSandbox.closeSearchResultTab(105);
+  const otherWindowActiveResult = await backgroundSandbox.closeSearchResultTab(105, 'https://example.com/other-window');
   assert.deepStrictEqual({ ...otherWindowActiveResult }, {
     closedTabId: 105,
     title: '其他窗口活动页',
@@ -2980,7 +3455,7 @@ async function runAsyncChecks() {
 
   const handleCloseResult = await backgroundSandbox.handleMessage({
     action: 'close-search-result-tab',
-    tabId: 106
+    tabId: 106, expectedUrl: 'https://example.com/message'
   });
   assert.strictEqual(handleCloseResult.closedTabId, 106);
   assert.deepStrictEqual(closeSearchResultRemovedIds, [101, 105, 106]);
@@ -2995,7 +3470,7 @@ async function runAsyncChecks() {
   };
 
   await assert.rejects(
-    () => backgroundSandbox.closeSearchResultTab(101),
+    () => backgroundSandbox.closeSearchResultTab(101, 'https://example.com/a'),
     /该标签受保护，未关闭/
   );
   assert.strictEqual(closeSearchResultRemovedIds.length, closeSearchResultRemovedCountBeforeReadFailure);
@@ -3023,6 +3498,13 @@ async function runAsyncChecks() {
   assert.deepStrictEqual(Array.from(storedSettingsForPriorityMove.priorityGroups, (group) => group.groupKey), ['github.com', 'google.com']);
   assert.deepStrictEqual(Array.from(storedSettingsForPriorityMove.priorityGroups, (group) => group.sortOrder), [0, 1]);
 
+  storedSettingsForPriorityMove.priorityGroups = ['a.test', 'b.test', 'c.test'].map((groupKey, sortOrder) => ({ groupKey, sortOrder }));
+  const moveVisibleGroup = { action: 'move-priority-group', groupKey: 'c.test', direction: 'up', adjacentGroupKey: 'a.test' };
+  assert.strictEqual((await backgroundSandbox.handleMessage(moveVisibleGroup)).moved, true);
+  assert.deepStrictEqual(Array.from(storedSettingsForPriorityMove.priorityGroups, (group) => group.groupKey), ['c.test', 'b.test', 'a.test']);
+  assert.strictEqual((await backgroundSandbox.handleMessage(moveVisibleGroup)).moved, false);
+  assert.strictEqual((await backgroundSandbox.handleMessage({ ...moveVisibleGroup, direction: 'down', adjacentGroupKey: 'gone.test' })).moved, false);
+
   const groupOperations = {
     grouped: [],
     ungrouped: [],
@@ -3038,6 +3520,12 @@ async function runAsyncChecks() {
     { id: 51, url: 'https://pinned.test.com', pinned: true, groupId: 4 }
   ];
   backgroundSandbox.chrome.tabs = {
+    query: async ({ windowId, groupId }) => {
+      assert.strictEqual(windowId, 1);
+      return (await backgroundSandbox.queryCurrentWindowTabs())
+        .filter((tab) => groupId === undefined || groupId === tab.groupId)
+        .map((tab) => ({ ...tab, windowId }));
+    },
     group: async ({ tabIds }) => {
       groupOperations.grouped.push(Array.from(tabIds));
       return groupOperations.grouped.length;
@@ -3047,7 +3535,7 @@ async function runAsyncChecks() {
     }
   };
   backgroundSandbox.chrome.tabGroups = {
-    get: async (groupId) => ({ id: groupId, title: '旧分组', color: 'grey' }),
+    get: async (groupId) => ({ id: groupId, windowId: 1, title: '旧分组', color: 'grey' }),
     update: async (groupId, options) => {
       groupOperations.updated.push({ groupId, options });
     }
@@ -3344,6 +3832,67 @@ async function runAsyncChecks() {
   });
   assert.strictEqual(deletedRuleResult.settings.groupRules.length, 0);
 
+  const addRule = (name, targetTitle, selectedGroupKey) => backgroundSandbox.handleMessage({
+    action: 'create-group-rule', selectedGroupKey,
+    rule: { name, targetTitle, minTabsPerGroup: 1, conditionTree: makeConditionTree([{ field: 'title', operator: 'equals', value: name }]) }
+  });
+  const [firstWrite, secondWrite, starWrite] = await Promise.all([
+    addRule('家庭文档', '工作'), addRule('同组文档', '工作'),
+    backgroundSandbox.handleMessage({ action: 'toggle-priority-group', groupKey: 'custom:工作' })
+  ]);
+  assert.strictEqual(firstWrite.rule.targetGroupKey, secondWrite.rule.targetGroupKey);
+  assert.strictEqual(starWrite.starred, true);
+  assert.strictEqual(storedState['tabgod.settings'].groupRules.length, 2);
+  assert.strictEqual(storedState['tabgod.settings'].priorityGroups[0].groupKey, 'custom:工作');
+
+  await backgroundSandbox.handleMessage({ action: 'update-group-rule', ruleId: firstWrite.rule.id, rule: { targetTitle: '家庭' } });
+  const [newWork, sameHome] = await Promise.all([addRule('公司文档', '工作'), addRule('家庭表格', '家庭')]);
+  assert.notStrictEqual(newWork.rule.targetGroupKey, firstWrite.rule.targetGroupKey);
+  assert.strictEqual(sameHome.rule.targetGroupKey, firstWrite.rule.targetGroupKey);
+  const renamedGroups = backgroundSandbox.buildGroupSummaries(
+    ['家庭文档', '公司文档', '家庭表格'].map((title, index) => ({ id: index + 1, index, title, url: 'https://docs.test/' + index })),
+    storedState['tabgod.settings']
+  );
+  assert.deepStrictEqual(Array.from(renamedGroups, (group) => [group.title, group.tabCount, group.starred]), [['家庭', 2, true], ['工作', 1, false]]);
+  await backgroundSandbox.handleMessage({ action: 'update-group-rule', ruleId: newWork.rule.id, rule: { enabled: false } });
+  assert.strictEqual((await addRule('新工作文档', '工作')).rule.targetGroupKey, newWork.rule.targetGroupKey);
+
+  await backgroundSandbox.handleMessage({ action: 'update-group-rule', ruleId: firstWrite.rule.id, rule: { enabled: false } });
+  const savedRuleCount = storedState['tabgod.settings'].groupRules.length;
+  await assert.rejects(() => addRule('待选规则', '工作'), (error) => error.code === 'group-selection-required');
+  await assert.rejects(() => addRule('过期选择', '工作', 'custom:已删除'), /目标分组已变化/);
+  assert.strictEqual(storedState['tabgod.settings'].groupRules.length, savedRuleCount);
+  const chosen = await addRule('归入新工作', '工作', newWork.rule.targetGroupKey);
+  assert.strictEqual(chosen.rule.targetGroupKey, newWork.rule.targetGroupKey);
+
+  const temporary = await addRule('临时规则', '临时');
+  const inactive = await addRule('停用的临时规则', '临时');
+  const removeRule = (id) => backgroundSandbox.handleMessage({ action: 'delete-group-rule', ruleId: id });
+  const starredKeys = () => Array.from(storedState['tabgod.settings'].priorityGroups, (group) => group.groupKey);
+  await backgroundSandbox.handleMessage({ action: 'toggle-priority-group', groupKey: temporary.rule.targetGroupKey });
+  await backgroundSandbox.handleMessage({ action: 'update-group-rule', ruleId: inactive.rule.id, rule: { enabled: false } });
+  await removeRule(temporary.rule.id);
+  assert.ok(starredKeys().includes('custom:临时'), '停用的规则仍保有分组和星标');
+  await removeRule(inactive.rule.id);
+  assert.ok(!starredKeys().includes('custom:临时'));
+  await assert.rejects(() => backgroundSandbox.handleMessage({ action: 'toggle-priority-group', groupKey: 'custom:临时' }), /已不存在/);
+  storedState['tabgod.settings'].priorityGroups.push({ groupKey: 'custom:已删除' }, { groupKey: 'domain.test' });
+  assert.strictEqual((await addRule('重建规则', '已删除')).rule.targetGroupKey, 'custom:已删除');
+  assert.ok(!starredKeys().includes('custom:已删除'), '旧星标不可传给重建的同名分组');
+  assert.ok(starredKeys().includes('domain.test'), '主域名星标无需自定义规则');
+
+  const originalSettingsWrite = backgroundSandbox.chrome.storage.local.set;
+  backgroundSandbox.chrome.storage.local.set = async () => {
+    backgroundSandbox.chrome.storage.local.set = originalSettingsWrite;
+    throw new Error('模拟写入失败');
+  };
+  const [failedSave, followingSave] = await Promise.allSettled([addRule('失败规则', '失败'), addRule('后续规则', '后续')]);
+  assert.strictEqual(failedSave.status, 'rejected');
+  assert.match(failedSave.reason.message, /模拟写入失败/);
+  assert.strictEqual(followingSave.status, 'fulfilled');
+  assert.ok(storedState['tabgod.settings'].groupRules.some((rule) => rule.name === '后续规则'));
+  assert.ok(!storedState['tabgod.settings'].groupRules.some((rule) => rule.name === '失败规则'));
+
   const updateSettingsStoredState = {
     'tabgod.settings': backgroundSandbox.normalizeSettings({
       minTabsPerGroup: 3,
@@ -3356,6 +3905,8 @@ async function runAsyncChecks() {
     ungrouped: [],
     updated: []
   };
+  let focusedThresholdWindow = 7;
+  backgroundSandbox.chrome.windows.getCurrent = async () => ({ id: focusedThresholdWindow });
 
   backgroundSandbox.chrome.storage = {
     local: {
@@ -3368,13 +3919,15 @@ async function runAsyncChecks() {
       },
       set: async (values) => {
         Object.assign(updateSettingsStoredState, values);
+        focusedThresholdWindow = 12;
       }
     }
   };
-  backgroundSandbox.queryCurrentWindowTabs = async () => [
-    { id: 1001, title: '项目一', url: 'https://solo.example.com/a', pinned: false, groupId: -1 }
-  ];
   backgroundSandbox.chrome.tabs = {
+    query: async ({ windowId }) => {
+      assert.strictEqual(windowId, 7);
+      return [{ id: 1001, title: '项目一', url: 'https://solo.example.com/a', windowId, pinned: false, groupId: -1 }];
+    },
     group: async ({ tabIds }) => {
       updateSettingsOperations.grouped.push(Array.from(tabIds));
       return 100;
@@ -3384,6 +3937,7 @@ async function runAsyncChecks() {
     }
   };
   backgroundSandbox.chrome.tabGroups = {
+    get: async (id) => ({ id, windowId: 7, title: '', color: 'grey' }),
     update: async (groupId, options) => {
       updateSettingsOperations.updated.push({ groupId, options });
     }
@@ -3398,6 +3952,38 @@ async function runAsyncChecks() {
   assert.strictEqual(updateSettingsResult.settings.minTabsPerGroup, 1);
   assert.strictEqual(updateSettingsStoredState['tabgod.settings'].minTabsPerGroup, 1);
   assert.deepStrictEqual(updateSettingsOperations.grouped, [[1001]]);
+
+  const thresholdInput = popupSandbox.document.getElementById('minTabsPerGroupInput');
+  const thresholdStatus = popupSandbox.document.getElementById('statusText');
+  const previousSendMessage = popupSandbox.sendMessage;
+  const previousLoadState = popupSandbox.loadState;
+  const previousThresholdWindow = vm.runInContext('state.currentWindowId', popupSandbox);
+  try {
+    vm.runInContext('state.currentWindowId = 7;', popupSandbox);
+    popupSandbox.sendMessage = (action, payload) => {
+      assert.strictEqual(payload.windowId, 7);
+      return backgroundSandbox.handleMessage({ action, ...payload });
+    };
+    popupSandbox.loadState = async () => {};
+    backgroundSandbox.chrome.tabs.group = async () => {
+      throw new Error('创建分组失败');
+    };
+    thresholdInput.value = '1';
+    await popupSandbox.saveGroupThreshold();
+    assert.strictEqual(thresholdStatus.textContent, '已保存分组阈值：至少 1 个标签，1 处分组调整失败');
+
+    backgroundSandbox.chrome.tabs.query = async () => {
+      throw new Error('窗口已关闭');
+    };
+    thresholdInput.value = '3';
+    await popupSandbox.saveGroupThreshold();
+    assert.strictEqual(updateSettingsStoredState['tabgod.settings'].minTabsPerGroup, 3);
+    assert.strictEqual(thresholdStatus.textContent, '已保存分组阈值：至少 3 个标签，当前窗口分组未完成：窗口已关闭');
+  } finally {
+    vm.runInContext(`state.currentWindowId = ${previousThresholdWindow};`, popupSandbox);
+    popupSandbox.sendMessage = previousSendMessage;
+    popupSandbox.loadState = previousLoadState;
+  }
 }
 
 runAsyncChecks()

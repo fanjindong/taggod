@@ -33,6 +33,9 @@
   ]);
 
   const GROUP_RULE_FIELDS = new Set(['hostname', 'primaryDomain', 'path', 'url', 'title']);
+  const CUSTOM_GROUP_KEY_PREFIX = 'custom:';
+  const GROUP_SELECTION_REQUIRED = 'group-selection-required';
+  const RECENTLY_CLOSED_RESULT_TYPE = 'recentlyClosed';
   const GROUP_RULE_OPERATORS = new Set(['contains', 'equals', 'startsWith']);
   const GROUP_RULE_LOGICS = new Set(['and', 'or']);
   const RULE_MATCH_CONTEXT_CACHE = new WeakMap();
@@ -359,7 +362,7 @@
   function buildGroupRuleIdentity(rule) {
     const targetTitle = String(rule && rule.targetTitle ? rule.targetTitle : rule && rule.name ? rule.name : '').trim();
     const name = String(rule && rule.name ? rule.name : targetTitle).trim();
-    const targetGroupKey = String(rule && rule.targetGroupKey ? rule.targetGroupKey : targetTitle ? `custom:${targetTitle}` : '').trim();
+    const targetGroupKey = String(rule && rule.targetGroupKey ? rule.targetGroupKey : targetTitle ? CUSTOM_GROUP_KEY_PREFIX + targetTitle : '').trim();
     const conditionTree = normalizeConditionTree(rule && rule.conditionTree);
 
     return {
@@ -455,9 +458,10 @@
   /**
    * 归一化优先分组顺序并压紧排序编号。
    * @param {Array<Object>} priorityGroups 原始优先分组列表。
+   * @param {Set<string>} [ruleGroupKeys] 已配置的规则分组键，包含停用规则。
    * @returns {Array<Object>} 顺序稳定的优先分组列表。
    */
-  function normalizePriorityGroups(priorityGroups) {
+  function normalizePriorityGroups(priorityGroups, ruleGroupKeys) {
     if (!Array.isArray(priorityGroups)) {
       return [];
     }
@@ -469,6 +473,10 @@
 
       if (!groupKey || usedGroupKeys.has(groupKey)) {
         // 重复分组键会让显式顺序出现歧义，保留第一条更符合用户在列表中看到的顺序。
+        return null;
+      }
+      // 自定义分组只由规则创建；最后一条规则删除后，旧配置里的星标也应释放。
+      if (ruleGroupKeys && groupKey.startsWith(CUSTOM_GROUP_KEY_PREFIX) && !ruleGroupKeys.has(groupKey)) {
         return null;
       }
 
@@ -502,8 +510,9 @@
     const normalized = Object.assign({}, DEFAULT_SETTINGS, settings || {});
     normalized.minTabsPerGroup = normalizeMinTabsPerGroup(normalized.minTabsPerGroup);
 
-    normalized.priorityGroups = normalizePriorityGroups(normalized.priorityGroups);
     normalized.groupRules = normalizeGroupRules(normalized.groupRules);
+    const ruleGroupKeys = new Set(normalized.groupRules.map((rule) => rule.targetGroupKey));
+    normalized.priorityGroups = normalizePriorityGroups(normalized.priorityGroups, ruleGroupKeys);
 
     return normalized;
   }
@@ -604,6 +613,24 @@
     return titleMap;
   }
 
+  function buildRuleGroupMap(rules) {
+    const groups = new Map();
+    for (const rule of rules) {
+      // 第一条启用规则决定组名。全部停用时仍可按第一条规则找回原组。
+      const existing = groups.get(rule.targetGroupKey);
+      if (!existing || (!existing.enabled && rule.enabled)) {
+        groups.set(rule.targetGroupKey, rule);
+      }
+    }
+    return groups;
+  }
+
+  function findCustomGroupsByTitle(rules, title) {
+    return Array.from(buildRuleGroupMap(rules).values()).filter((rule) =>
+      rule.targetGroupKey.startsWith(CUSTOM_GROUP_KEY_PREFIX) && rule.targetTitle === title
+    );
+  }
+
   /**
    * 使用已解析的分组信息生成稳定标题映射，避免批量调用方重复执行规则匹配。
    * @param {Array<Object>} groupInfos 标签页最终分组信息列表。
@@ -612,28 +639,21 @@
    */
   function buildResolvedGroupTitleMapFromGroupInfos(groupInfos, normalizedSettings) {
     const safeGroupInfos = Array.isArray(groupInfos) ? groupInfos : [];
-    const domainTitleMap = buildGroupTitleMap(safeGroupInfos
+    const titleMap = buildGroupTitleMap(safeGroupInfos
       .filter((info) => !info.ruleId)
       .map((info) => info.groupKey));
-    const titleMap = new Map(domainTitleMap);
     const resolvedRuleGroupKeys = new Set(safeGroupInfos
       .filter((info) => info.ruleId)
       .map((info) => info.groupKey));
-    const customTitleGroupKeys = new Set();
-
-    normalizedSettings.groupRules.forEach((rule) => {
-      if (
-        !rule.enabled
-        || !resolvedRuleGroupKeys.has(rule.targetGroupKey)
-        || customTitleGroupKeys.has(rule.targetGroupKey)
-      ) {
-        return;
+    if (resolvedRuleGroupKeys.size) {
+      const ruleGroups = buildRuleGroupMap(normalizedSettings.groupRules);
+      for (const key of resolvedRuleGroupKeys) {
+        const rule = ruleGroups.get(key);
+        if (rule?.enabled) {
+          titleMap.set(key, rule.targetTitle);
+        }
       }
-
-      // 同一分组键的标题只由规则顺序决定，不能随当前标签子集或最近关闭记录变化。
-      titleMap.set(rule.targetGroupKey, rule.targetTitle);
-      customTitleGroupKeys.add(rule.targetGroupKey);
-    });
+    }
 
     return titleMap;
   }
@@ -700,7 +720,11 @@
   // 显式命名空间避免共享脚本向弹窗和后台散落大量隐式全局变量。
   globalThis.TabGodGrouping = Object.freeze({
     DEFAULT_SETTINGS,
+    CUSTOM_GROUP_KEY_PREFIX,
+    GROUP_SELECTION_REQUIRED,
+    RECENTLY_CLOSED_RESULT_TYPE,
     MAX_GROUP_RULE_CONDITION_COUNT,
+    findCustomGroupsByTitle,
     buildGroupRuleIdentity,
     buildGroupTitleMap,
     buildResolvedGroupTitleMapFromGroupInfos,

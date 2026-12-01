@@ -36,6 +36,13 @@
   const CUSTOM_GROUP_KEY_PREFIX = 'custom:';
   const GROUP_SELECTION_REQUIRED = 'group-selection-required';
   const RECENTLY_CLOSED_RESULT_TYPE = 'recentlyClosed';
+  const ORGANIZE_TABS_ACTION = 'organize-tabs';
+  const UNDO_ORGANIZE_ACTION = 'undo-organize';
+  const SETTINGS_STORAGE_KEY = 'tabgod.settings';
+
+  function getOrganizeUndoKey(windowId) {
+    return `tabgod.organizeUndo.${windowId}`;
+  }
   const GROUP_RULE_OPERATORS = new Set(['contains', 'equals', 'startsWith']);
   const GROUP_RULE_LOGICS = new Set(['and', 'or']);
   const RULE_MATCH_CONTEXT_CACHE = new WeakMap();
@@ -723,6 +730,10 @@
     CUSTOM_GROUP_KEY_PREFIX,
     GROUP_SELECTION_REQUIRED,
     RECENTLY_CLOSED_RESULT_TYPE,
+    ORGANIZE_TABS_ACTION,
+    UNDO_ORGANIZE_ACTION,
+    SETTINGS_STORAGE_KEY,
+    getOrganizeUndoKey,
     MAX_GROUP_RULE_CONDITION_COUNT,
     findCustomGroupsByTitle,
     buildGroupRuleIdentity,

@@ -7,6 +7,7 @@ const rootDir = path.resolve(__dirname, '..');
 const requiredFiles = [
   'manifest.json',
   'grouping.js',
+  'organize-undo.js',
   'background.js',
   'popup.html',
   'popup.css',
@@ -160,6 +161,7 @@ assert.ok(popupStructureJsContent.includes('audible: Boolean(sourceTab.audible)'
 assert.ok(backgroundStructureJsContent.includes("importScripts('grouping.js')"));
 assert.ok(popupStructureHtmlContent.indexOf('src="grouping.js"') < popupStructureHtmlContent.indexOf('src="popup.js"'));
 assert.ok(releaseWorkflowContent.includes('grouping.js'));
+assert.ok(releaseWorkflowContent.includes('organize-undo.js'));
 assert.ok(releaseWorkflowContent.includes('assets/icons/icon-128.png'));
 assert.ok(!releaseWorkflowContent.includes('            README.md \\'));
 assert.ok(!releaseWorkflowContent.includes('            assets\n'));
@@ -223,7 +225,7 @@ assert.ok(readmeStructureContent.includes('实际生效的打开和整理快捷�
 assert.ok(readmeStructureContent.includes('`chrome.storage.local`'));
 assert.ok(!readmeStructureContent.includes('“更多工具”里新增自定义分组规则'));
 
-for (const scriptFile of ['grouping.js', 'background.js', 'popup.js']) {
+for (const scriptFile of ['grouping.js', 'organize-undo.js', 'background.js', 'popup.js']) {
   const scriptPath = path.join(rootDir, scriptFile);
   const scriptContent = fs.readFileSync(scriptPath, 'utf8');
 
@@ -233,7 +235,26 @@ for (const scriptFile of ['grouping.js', 'background.js', 'popup.js']) {
 
 const backgroundPath = path.join(rootDir, 'background.js');
 const backgroundContent = fs.readFileSync(backgroundPath, 'utf8');
+const undoContent = fs.readFileSync(path.join(rootDir, 'organize-undo.js'), 'utf8');
 const groupingContent = fs.readFileSync(groupingJsPath, 'utf8');
+
+function makeSessionStorage() {
+  const values = {};
+  return {
+    onChanged: { addListener() {} },
+    async get(key) { return { [key]: structuredClone(values[key]) }; },
+    async set(items) { Object.assign(values, structuredClone(items)); },
+    async remove(key) { delete values[key]; }
+  };
+}
+
+function loadBackground(sandbox) {
+  sandbox.chrome.windows ??= {};
+  sandbox.chrome.windows.onRemoved = { addListener() {} };
+  sandbox.crypto = require('node:crypto').webcrypto;
+  vm.runInContext(undoContent, sandbox, { filename: 'organize-undo.js' });
+  vm.runInContext(backgroundContent, sandbox, { filename: 'background.js' });
+}
 const backgroundCommandListeners = [];
 const backgroundBadgeCalls = [];
 const backgroundTimers = new Map();
@@ -326,7 +347,7 @@ backgroundSandbox.TabGodGrouping = Object.freeze(Object.assign({}, backgroundGro
 }));
 // 校验脚本继续通过沙箱属性访问纯函数，避免测试依赖后台脚本内部的词法声明方式。
 Object.assign(backgroundSandbox, backgroundGroupingApi);
-vm.runInContext(backgroundContent, backgroundSandbox, { filename: 'background.js' });
+loadBackground(backgroundSandbox);
 
 // 原始配置包装只服务校验用例，生产批量路径直接接收已归一化配置。
 Object.assign(backgroundSandbox, {
@@ -1538,6 +1559,7 @@ const popupSandbox = {
       }
     },
     storage: {
+      session: makeSessionStorage(),
       local: {
         async get(keys) {
           popupChromeCalls.storageGets.push(keys);
@@ -2823,7 +2845,7 @@ async function assertOrganizeMinimalWritesContract() {
       async setBadgeBackgroundColor() {}
     },
     windows: { getCurrent: async () => ({ id: focusedWindowId }) },
-    storage: { local: { get: async () => ({ 'tabgod.settings': settings }) } },
+    storage: { session: makeSessionStorage(), local: { get: async () => ({ 'tabgod.settings': settings }) } },
     tabs: {
       async query(query) {
         queries.push({ ...query });
@@ -2878,6 +2900,9 @@ async function assertOrganizeMinimalWritesContract() {
       }
     },
     tabGroups: {
+      async query({ windowId }) {
+        return Array.from(groups.values()).filter((group) => group.windowId === windowId);
+      },
       async get(id) {
         if (id === failGroupReadId) {
           throw new Error('分组已消失');
@@ -2895,7 +2920,7 @@ async function assertOrganizeMinimalWritesContract() {
   } };
   vm.createContext(sandbox);
   vm.runInContext(groupingContent, sandbox);
-  vm.runInContext(backgroundContent, sandbox);
+  loadBackground(sandbox);
   const tab = (id, host, groupId = -1, pinned = false) => ({
     id, url: `https://${host}/`, title: host, windowId: 1, groupId, pinned
   });
@@ -2915,7 +2940,7 @@ async function assertOrganizeMinimalWritesContract() {
   assert.strictEqual(first.movedCount, 1);
   assert.strictEqual(first.unchangedCount, 2);
   assert.strictEqual(first.failedMoveCount, 0);
-  assert.deepStrictEqual(queries, [{ windowId: 1 }, { windowId: 1 }, { windowId: 1, groupId: 10 }]);
+  assert.deepStrictEqual(queries, [{ windowId: 1 }, { windowId: 1 }, { windowId: 1, groupId: 10 }, { windowId: 1 }]);
   assert.strictEqual(groups.get(10).collapsed, true);
 
   focusedWindowId = 1;
@@ -3007,7 +3032,8 @@ async function assertOrganizeMinimalWritesContract() {
   failGrouping = false;
   failGroupReadId = 80;
   failGroupUpdateId = 81;
-  groups.set(81, { windowId: 1, title: '旧标题', color: 'grey' });
+  groups.set(80, { id: 80, windowId: 1, title: 'a', color: 'blue', collapsed: false });
+  groups.set(81, { id: 81, windowId: 1, title: '旧标题', color: 'grey', collapsed: false });
   setTabs([tab(1, 'a.test', 80), tab(2, 'a.test', 80), tab(3, 'b.test', 81), tab(4, 'b.test', 81),
     tab(5, 'c.test'), tab(6, 'c.test')]);
   const partialGroups = await sandbox.organizeTabs();
@@ -3087,6 +3113,76 @@ async function assertOrganizeMinimalWritesContract() {
   await Promise.all([legacySave, newerSave]);
   assert.strictEqual(settings.minTabsPerGroup, 3);
   assert.ok(tabs.every((item) => item.groupId === -1));
+
+  // 手建跨域组被拆开后，重建原组必须保留成员、颜色和折叠状态。
+  settings = { minTabsPerGroup: 2 };
+  const sourceGroup = { id: 91, windowId: 1, title: '周五上线', color: 'purple', collapsed: true };
+  groups.set(sourceGroup.id, sourceGroup);
+  const manualLayout = () => [
+    tab(71, 'doc.test', 91), tab(72, 'code.test', 91), tab(73, 'solo.test')
+  ];
+  const recordKey = sandbox.TabGodGrouping.getOrganizeUndoKey(1);
+  const recordForWindow = async () => (await sandbox.chrome.storage.session.get(recordKey))[recordKey];
+  const undo = (id) => sandbox.handleMessage({ action: 'undo-organize', windowId: 1, recordId: id });
+  setTabs(manualLayout());
+  await sandbox.organizeTabs(1);
+  const firstRecord = await recordForWindow();
+  assert.ok(!JSON.stringify(firstRecord).includes('https://'));
+  await sandbox.organizeTabs(1);
+  assert.equal((await recordForWindow()).id, firstRecord.id);
+  await assert.rejects(undo('旧弹窗的记录'), /已更新/);
+  setTabs([tabs[0], tab(74, 'new.test'), ...tabs.slice(1)]);
+  await assert.rejects(undo(firstRecord.id), /新页的位置会拆开/);
+  assert.deepStrictEqual(writes, []);
+  assert.equal(await recordForWindow(), undefined);
+
+  setTabs(manualLayout());
+  await sandbox.organizeTabs(1);
+  const retryRecord = await recordForWindow();
+  // 一页离开原窗口，一页新开。恢复组名临时失败后，重试复用刚建好的组。
+  setTabs([tabs[0], tabs[1], tab(75, 'new.test')]);
+  tabs.push({ ...tab(73, 'solo.test'), windowId: 2, index: 0 });
+  failGroupUpdateId = nextGroupId;
+  const queryGroups = sandbox.chrome.tabGroups.query;
+  sandbox.chrome.tabs.group = async (options) => {
+    const id = await groupTabs(options);
+    sandbox.chrome.tabs.group = groupTabs;
+    sandbox.chrome.tabGroups.query = async () => {
+      sandbox.chrome.tabGroups.query = queryGroups;
+      throw new Error('暂时读不到新建的组');
+    };
+    return id;
+  };
+  const interruptedRead = await undo(retryRecord.id);
+  assert.equal(interruptedRead.partial, true);
+  assert.match(interruptedRead.message, /暂时读不到新建的组/);
+  const interrupted = await undo(retryRecord.id);
+  assert.equal(interrupted.partial, true);
+  assert.match(interrupted.message, /待恢复 0 个标签、1 个分组/);
+  assert.equal((await recordForWindow()).id, retryRecord.id);
+  failGroupUpdateId = null;
+  writes.length = 0;
+  assert.equal((await undo(retryRecord.id)).partial, false);
+  assert.deepStrictEqual(writes.map(([kind]) => kind), ['update']);
+  assert.deepStrictEqual(tabs.map((item) => [item.id, item.windowId]), [[71, 1], [72, 1], [75, 1], [73, 2]]);
+  assert.equal(tabs[0].groupId, tabs[1].groupId);
+  assert.notEqual(tabs[0].groupId, 91);
+  const rebuilt = groups.get(tabs[0].groupId);
+  assert.deepStrictEqual([rebuilt.title, rebuilt.color, rebuilt.collapsed], ['周五上线', 'purple', true]);
+  assert.equal(await recordForWindow(), undefined);
+
+  // 整理正在改组名时，用户拖动了另外两页，不能把这次拖动也记成插件的改动。
+  setTabs([tab(71, 'doc.test', 91), tab(72, 'doc.test', 91), tab(73, 'y.test'), tab(74, 'z.test')]);
+  const updateGroup = sandbox.chrome.tabGroups.update;
+  sandbox.chrome.tabGroups.update = async (id, props) => {
+    await updateGroup(id, props);
+    [tabs[2], tabs[3]] = [tabs[3], tabs[2]];
+    tabs.forEach((item, index) => { item.index = index; });
+  };
+  const concurrentEdit = await sandbox.organizeTabs(1);
+  assert.match(concurrentEdit.undoWarning, /其他标签被移动/);
+  assert.equal(await recordForWindow(), undefined);
+  assert.deepStrictEqual(tabs.map((item) => item.id), [71, 72, 74, 73]);
 }
 
 async function assertManagementStateContract() {
@@ -3113,7 +3209,7 @@ async function assertManagementStateContract() {
   } };
   vm.createContext(sandbox);
   vm.runInContext(groupingContent, sandbox);
-  vm.runInContext(backgroundContent, sandbox);
+  loadBackground(sandbox);
 
   const result = await sandbox.handleMessage({ action: 'get-management-state' });
   assert.deepStrictEqual(Object.keys(result).sort(), ['groups', 'settings']);
@@ -3134,6 +3230,79 @@ async function assertManagementStateContract() {
   assert.strictEqual(tabQueries.length, 1);
 }
 
+async function assertRuleMatchPreviewContract() {
+  const state = vm.runInContext('state', popupSandbox);
+  const { tabs, storage } = popupSandbox.chrome;
+  const original = {
+    query: tabs.query, get: storage.local.get, append: popupSandbox.appendRulePreviewList,
+    editor: state.ruleEditor, windowId: state.currentWindowId
+  };
+  const rule = (id, field, value, enabled = true) => ({
+    id, name: id, targetTitle: '同一组', targetGroupKey: 'custom:同一组', enabled,
+    conditionTree: makeConditionTree([{ field, operator: 'contains', value }])
+  });
+  const earlier = rule('代码评审', 'title', 'PR');
+  const draft = rule('当前草稿', 'hostname', 'example.test');
+  const raw = Array.from({ length: 105 }, (_, index) => ({
+    id: index + 1, index, title: index === 0 ? 'PR' : '项目', pendingUrl: 'https://example.test/' + index
+  })).reverse();
+  raw.push({ ...raw[0], id: 200, pinned: true });
+  let reads = 0;
+  const lists = new Map();
+  try {
+    state.currentWindowId = 7;
+    state.ruleEditor = { visible: true, editingRuleId: '', draft, preview: null };
+    tabs.query = async (query) => {
+      assert.deepStrictEqual({ ...query }, { windowId: 7 });
+      reads += 1;
+      return raw;
+    };
+    storage.local.get = async () => ({ 'tabgod.settings': {
+      groupRules: [rule('停用', 'title', '项目', false), earlier], minTabsPerGroup: 200
+    } });
+    popupSandbox.appendRulePreviewList = (_, label, pages) => lists.set(label, Array.from(pages));
+    const summary = () => popupSandbox.document.getElementById('ruleMatchSummary').textContent;
+    await popupSandbox.loadRuleMatchPreview();
+    assert.equal(summary(), '符合条件 105 页，本规则生效 104 页，前面的规则先匹配 1 页');
+    assert.equal(lists.get('本规则生效')[0].tab.id, 2);
+    assert.equal(lists.get('前面的规则先匹配')[0].earlierRule, '代码评审');
+    state.ruleEditor.draft.enabled = false;
+    popupSandbox.renderRuleMatchPreview();
+    assert.match(summary(), /已停用/);
+    state.ruleEditor.draft.enabled = true;
+    draft.conditionTree.children.push({ type: 'condition', field: 'title', operator: 'contains', value: '' });
+    popupSandbox.renderRuleMatchPreview();
+    assert.equal(summary(), '请补全匹配条件');
+    draft.conditionTree.children[1].value = '其他';
+    popupSandbox.renderRuleMatchPreview();
+    assert.match(summary(), /没有符合条件/);
+    draft.conditionTree.logic = 'or';
+    popupSandbox.renderRuleMatchPreview();
+    assert.match(summary(), /符合条件 105 页/);
+    assert.equal(reads, 1, '输入只重算草稿，不重新读取窗口');
+    state.ruleEditor.editingRuleId = earlier.id;
+    await popupSandbox.loadRuleMatchPreview();
+    assert.match(summary(), /本规则生效 105 页/);
+
+    let resolveOld;
+    const slow = new Promise((resolve) => { resolveOld = resolve; });
+    tabs.query = () => slow;
+    const older = popupSandbox.loadRuleMatchPreview();
+    await new Promise((resolve) => setImmediate(resolve));
+    tabs.query = async () => { throw new Error('无法读取测试窗口'); };
+    await popupSandbox.loadRuleMatchPreview();
+    resolveOld(raw);
+    await older;
+    assert.equal(summary(), '无法读取测试窗口');
+  } finally {
+    tabs.query = original.query;
+    storage.local.get = original.get;
+    popupSandbox.appendRulePreviewList = original.append;
+    state.ruleEditor = original.editor;
+    state.currentWindowId = original.windowId;
+  }
+}
+
 async function runAsyncChecks() {
   await assertManagementStateContract();
   await assertPopupPaintBeforeBrowserDataContract();
@@ -3142,6 +3311,7 @@ async function runAsyncChecks() {
   await assertPopupSearchInteractionContract();
   await assertSearchSelectionStabilityContract();
   await assertPopupRuleAndDuplicateReviewUpdates();
+  await assertRuleMatchPreviewContract();
   await assertOrganizeMinimalWritesContract();
 
   const organizeWorkflowTabs = batchNormalizationTabs.slice(0, 12).map((tab) => Object.assign({}, tab, {
@@ -3169,6 +3339,7 @@ async function runAsyncChecks() {
     ungroup: async () => {}
   };
   backgroundSandbox.chrome.tabGroups = {
+    query: async () => [],
     update: async () => {}
   };
 
@@ -3937,6 +4108,7 @@ async function runAsyncChecks() {
     }
   };
   backgroundSandbox.chrome.tabGroups = {
+    query: async () => [],
     get: async (id) => ({ id, windowId: 7, title: '', color: 'grey' }),
     update: async (groupId, options) => {
       updateSettingsOperations.updated.push({ groupId, options });

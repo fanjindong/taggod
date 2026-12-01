@@ -1,11 +1,14 @@
 if (typeof importScripts === 'function') {
   // 后台和弹窗必须加载同一份分组规则实现，避免两个入口再次产生语义分叉。
   importScripts('grouping.js');
+  importScripts('organize-undo.js');
 }
 
 const {
   CUSTOM_GROUP_KEY_PREFIX,
   GROUP_SELECTION_REQUIRED,
+  ORGANIZE_TABS_ACTION,
+  UNDO_ORGANIZE_ACTION,
   RECENTLY_CLOSED_RESULT_TYPE,
   MAX_GROUP_RULE_CONDITION_COUNT,
   findCustomGroupsByTitle,
@@ -22,7 +25,7 @@ const {
 } = globalThis.TabGodGrouping;
 
 const STORAGE_KEYS = {
-  settings: 'tabgod.settings'
+  settings: globalThis.TabGodGrouping.SETTINGS_STORAGE_KEY
 };
 
 const GROUP_COLORS = ['blue', 'green', 'yellow', 'red', 'purple', 'cyan', 'orange', 'pink', 'grey'];
@@ -39,6 +42,10 @@ const COMMAND_BADGE_ERROR_COLOR = '#b91c1c';
 let commandBadgeClearTimer = null;
 let settingsWriteQueue = Promise.resolve();
 const windowGroupingTasks = new Map();
+
+chrome.windows.onRemoved.addListener((windowId) =>
+  runWindowGrouping(windowId, () => chrome.storage.session.remove(globalThis.TabGodGrouping.getOrganizeUndoKey(windowId)))
+);
 
 const TRACKING_QUERY_PARAMS = new Set([
   'utm_source',
@@ -532,6 +539,10 @@ async function organizeWindowTabs(windowId) {
     queryWindowTabs(windowId), chrome.storage.local.get([STORAGE_KEYS.settings])
   ]);
   const settings = normalizeSettings(stored[STORAGE_KEYS.settings]);
+  return TabGodUndo.record(windowId, tabs, (noteWrite) => applyWindowOrganization(windowId, tabs, settings, noteWrite));
+}
+
+async function applyWindowOrganization(windowId, tabs, settings, noteWrite) {
   const result = { movedCount: 0, unchangedCount: 0, failedMoveCount: 0 };
 
   if (tabs.length === 0) {
@@ -558,6 +569,7 @@ async function organizeWindowTabs(windowId) {
       const index = live.index < previousIndex ? previousIndex : previousIndex + 1;
       if (live.index !== index) {
         const movedTab = await chrome.tabs.move(tab.id, { index });
+        noteWrite([tab.id]);
         if (movedTab.index !== index || movedTab.windowId !== windowId) {
           throw new Error('标签未移动到目标位置');
         }
@@ -575,7 +587,7 @@ async function organizeWindowTabs(windowId) {
   const currentTabs = result.movedCount > 0 || result.failedMoveCount > 0
     ? await queryWindowTabs(windowId)
     : tabs;
-  const reconcileResult = await reconcileWindowGroupsFromTabs(currentTabs, settings);
+  const reconcileResult = await reconcileWindowGroupsFromTabs(currentTabs, settings, noteWrite);
 
   return Object.assign(result, {
     groupCount: reconcileResult.groupedCount,
@@ -615,7 +627,7 @@ async function readCurrentGroupMembers(plannedTabs, groupKey, normalizedSettings
   return { tabs, infos: Array.from(members.values()), groupedTabs, reusableGroupId: canReuse ? existingId : undefined };
 }
 
-async function reconcileWindowGroupsFromTabs(tabs, normalizedSettings) {
+async function reconcileWindowGroupsFromTabs(tabs, normalizedSettings, noteWrite) {
   const groups = new Map();
 
   tabs.forEach((tab) => {
@@ -653,6 +665,7 @@ async function reconcileWindowGroupsFromTabs(tabs, normalizedSettings) {
         const groupedIds = groupedTabs.map((tab) => tab.id);
         if (groupedIds.length > 0) {
           await chrome.tabs.ungroup(groupedIds);
+          noteWrite?.(groupedIds);
           ungroupedTabCount += groupedIds.length;
         }
         continue;
@@ -663,11 +676,13 @@ async function reconcileWindowGroupsFromTabs(tabs, normalizedSettings) {
       if (groupId === undefined) {
         const tabIds = groupTabs.map((tab) => tab.id);
         groupId = await chrome.tabs.group({ tabIds, createProperties: { windowId } });
+        noteWrite?.(tabIds);
         createdGroupCount += 1;
       } else if (groupedTabs.length < groupTabs.length) {
         // 后台页加入原组时保留折叠状态。若加入的是当前页，Chrome 会展开原组以显示它。
         const tabIds = groupTabs.filter((tab) => tab.groupId !== groupId).map((tab) => tab.id);
         await chrome.tabs.group({ groupId, tabIds });
+        noteWrite?.(tabIds);
         updatedGroupIds.add(groupId);
       }
 
@@ -682,6 +697,7 @@ async function reconcileWindowGroupsFromTabs(tabs, normalizedSettings) {
       }
       if (existingGroup.title !== desiredGroup.title || existingGroup.color !== desiredGroup.color) {
         await chrome.tabGroups.update(groupId, desiredGroup);
+        noteWrite?.([], groupId);
         if (reusableGroupId !== undefined) {
           updatedGroupIds.add(groupId);
         }
@@ -701,7 +717,7 @@ async function reconcileWindowGroupsFromTabs(tabs, normalizedSettings) {
 
 async function reconcileWindowGroupsFromNormalizedSettings(windowId, normalizedSettings) {
   const tabs = await queryWindowTabs(windowId);
-  return reconcileWindowGroupsFromTabs(tabs, normalizedSettings);
+  return TabGodUndo.record(windowId, tabs, (noteWrite) => reconcileWindowGroupsFromTabs(tabs, normalizedSettings, noteWrite), true);
 }
 
 function buildGroupSummariesFromNormalizedSettings(tabs, normalizedSettings) {
@@ -1342,7 +1358,7 @@ async function showCommandBadge(text, color) {
 
 async function handleCommand(command, windowId) {
   const operationMap = {
-    'organize-tabs': organizeTabs
+    [ORGANIZE_TABS_ACTION]: organizeTabs
   };
   const operation = operationMap[command];
 
@@ -1352,7 +1368,7 @@ async function handleCommand(command, windowId) {
 
   try {
     const result = await operation(windowId);
-    if (command === 'organize-tabs' && (result.failedMoveCount > 0 || result.failedGroupCount > 0)) {
+    if (command === ORGANIZE_TABS_ACTION && (result.failedMoveCount > 0 || result.failedGroupCount > 0 || result.undoWarning)) {
       await showCommandBadge('!', COMMAND_BADGE_ERROR_COLOR);
       return { handled: true, success: false, result };
     }
@@ -1388,8 +1404,15 @@ async function handleMessage(message) {
     return getDuplicateOverview(message.windowId);
   }
 
-  if (action === 'organize-tabs') {
+  if (action === ORGANIZE_TABS_ACTION) {
     return organizeTabs(message.windowId);
+  }
+
+  if (action === UNDO_ORGANIZE_ACTION) {
+    if (!Number.isInteger(message.windowId) || !message.recordId) {
+      throw new Error('请在需要撤回的窗口重新打开弹窗');
+    }
+    return runWindowGrouping(message.windowId, () => TabGodUndo.restore(message.windowId, message.recordId));
   }
 
   if (action === 'scan-duplicates') {

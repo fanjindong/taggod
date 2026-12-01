@@ -60,6 +60,7 @@
           </span>
         </button>
         <p id="actionStatusText" class="action-status-text" role="status"></p>
+        <button id="undoOrganizeButton" class="compact-button undo-organize-button" type="button" hidden>撤回上次整理</button>
         <div class="secondary-action-grid" aria-label="当前窗口辅助操作">
           <button id="scanDuplicatesButton" type="button" title="智能去重会先确认，不会直接关闭。">智能去重</button>
           <button id="moreToolsButton" class="secondary-management-button" type="button" aria-expanded="false" aria-controls="moreToolsSection">高级管理</button>
@@ -206,6 +207,15 @@
                     <div id="groupRuleConditionList" class="condition-list"></div>
                     <p class="helper-text">条件组可选择满足全部或满足任一；条件值没有默认值，必须填写后才会参与匹配。</p>
                   </div>
+
+                  <section class="rule-match-preview" aria-labelledby="ruleMatchHeading">
+                    <div class="condition-editor-header">
+                      <strong id="ruleMatchHeading">当前窗口匹配预览</strong>
+                      <button id="refreshRulePreviewButton" class="compact-button" type="button">刷新</button>
+                    </div>
+                    <p id="ruleMatchSummary" class="helper-text" role="status"></p>
+                    <div id="ruleMatchPages"></div>
+                  </section>
 
                   <div class="inline-actions">
                     <button id="saveGroupRuleButton" class="primary-action" type="submit">保存规则</button>

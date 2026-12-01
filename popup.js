@@ -31,6 +31,7 @@ const state = {
     resultMessage: ''
   },
   currentWindowId: null,
+  undoReadVersion: 0,
   openShortcut: '',
   query: '',
   visibleTabs: [],
@@ -56,7 +57,8 @@ const state = {
     // 表单状态放在前端本地，原因是未保存草稿不应污染 chrome.storage。
     visible: false,
     editingRuleId: '',
-    draft: null
+    draft: null,
+    preview: null
   }
 };
 
@@ -64,12 +66,14 @@ const state = {
 const DEFAULT_RECENT_RESULT_LIMIT = 30;
 // 搜索结果最多渲染 100 条，原因是弹窗空间有限，过多 DOM 会影响键盘选择响应。
 const SEARCH_RESULT_LIMIT = 100;
+const RULE_PREVIEW_SAMPLE_LIMIT = 3;
 const DUPLICATE_REVIEW_SCROLL_OPTIONS = { block: 'start', inline: 'nearest' };
+const GROUPING = globalThis.TabGodGrouping;
+const { ORGANIZE_TABS_ACTION, UNDO_ORGANIZE_ACTION, getOrganizeUndoKey } = GROUPING;
 const POPUP_STORAGE_KEYS = {
-  settings: 'tabgod.settings',
+  settings: GROUPING.SETTINGS_STORAGE_KEY,
   colorScheme: 'tabgod.colorScheme'
 };
-const GROUPING = globalThis.TabGodGrouping;
 
 function sendMessage(action, payload = {}) {
   return chrome.runtime.sendMessage(Object.assign({ action }, payload)).then((response) => {
@@ -165,7 +169,7 @@ const COMMAND_SHORTCUT_HINTS = [
     actionLabel: '打开弹窗'
   },
   {
-    commandName: 'organize-tabs',
+    commandName: ORGANIZE_TABS_ACTION,
     textId: 'organizeShortcutText',
     managementTextId: 'managementOrganizeShortcutText',
     containerId: 'organizeShortcutHint',
@@ -284,6 +288,13 @@ function bindRecentlyClosedSessionEvents() {
 document.addEventListener('DOMContentLoaded', () => {
   bindEvents();
   bindRecentlyClosedSessionEvents();
+  chrome.storage.session.onChanged.addListener((changes) => {
+    const change = changes[getOrganizeUndoKey(state.currentWindowId)];
+    if (change) {
+      state.undoReadVersion += 1;
+      showUndoRecord(change.newValue);
+    }
+  });
   focusSearchInput();
   window.requestAnimationFrame(() => {
     // 两帧之间先留一次真实绘制机会，避免冷态 Chrome API 抢在静态界面之前。
@@ -315,6 +326,9 @@ async function loadState(options = {}) {
     state.settings = data.settings || state.settings;
     state.overview = data.overview || state.overview;
     render();
+    if (state.currentWindowId !== null) {
+      loadUndoRecord(state.currentWindowId);
+    }
 
     if (options.keepMoreToolsFocus) {
       focusMoreTools();
@@ -499,7 +513,10 @@ async function loadDuplicateOverview() {
 
 function bindEvents() {
   document.addEventListener('keydown', handlePopupShortcutKeydown);
-  document.getElementById('organizeButton').addEventListener('click', () => runAction('organize-tabs'));
+  document.getElementById('organizeButton').addEventListener('click', () => runAction(ORGANIZE_TABS_ACTION));
+  document.getElementById('undoOrganizeButton').addEventListener('click', (event) =>
+    runAction(UNDO_ORGANIZE_ACTION, { recordId: event.currentTarget.dataset.recordId })
+  );
   document.getElementById('scanDuplicatesButton').addEventListener('click', scanDuplicates);
   document.getElementById('duplicateHintText').addEventListener('click', scanDuplicates);
   document.getElementById('saveGroupThresholdButton').addEventListener('click', saveGroupThreshold);
@@ -546,6 +563,7 @@ function bindEvents() {
   });
   document.getElementById('newGroupRuleButton').addEventListener('click', openNewGroupRuleForm);
   document.getElementById('groupRuleForm').addEventListener('submit', saveGroupRule);
+  document.getElementById('refreshRulePreviewButton').addEventListener('click', loadRuleMatchPreview);
   document.getElementById('cancelGroupRuleButton').addEventListener('click', closeGroupRuleForm);
   document.getElementById('addRuleConditionButton').addEventListener('click', addRuleCondition);
   document.getElementById('addRuleGroupButton').addEventListener('click', addRuleConditionGroup);
@@ -555,8 +573,29 @@ function bindEvents() {
   document.getElementById('groupRuleEnabledInput').addEventListener('change', updateRuleDraftFromForm);
 }
 
+function showUndoRecord(record) {
+  const button = document.getElementById('undoOrganizeButton');
+  button.dataset.recordId = record?.id || '';
+  button.hidden = !record;
+}
+
+async function loadUndoRecord(windowId) {
+  const version = ++state.undoReadVersion;
+  const key = getOrganizeUndoKey(windowId);
+  try {
+    const stored = await chrome.storage.session.get(key);
+    if (version === state.undoReadVersion) {
+      showUndoRecord(stored[key]);
+    }
+  } catch (error) {
+    if (version === state.undoReadVersion) {
+      setActionStatus(`无法读取撤回记录：${error.message}`, { error: true });
+    }
+  }
+}
+
 async function runAction(action, payload = {}, options = {}) {
-  if (action === 'organize-tabs') {
+  if (action === ORGANIZE_TABS_ACTION) {
     setMainActionLabel('正在整理...');
     setActionStatus('正在整理当前窗口...');
   }
@@ -564,18 +603,21 @@ async function runAction(action, payload = {}, options = {}) {
   setBusy(true);
 
   try {
-    if (action === 'organize-tabs') {
+    if (action === ORGANIZE_TABS_ACTION || action === UNDO_ORGANIZE_ACTION) {
       payload = { ...payload, windowId: await getPopupWindowId() };
     }
     const result = await sendMessage(action, payload);
     const message = formatActionResult(action, result);
     setStatus(message);
 
-    if (action === 'organize-tabs') {
+    if (action === ORGANIZE_TABS_ACTION) {
       const partiallyFailed = result.failedMoveCount > 0 || result.failedGroupCount > 0;
+      const hasWarning = partiallyFailed || Boolean(result.undoWarning);
       setMainActionLabel(partiallyFailed ? '部分完成' : '已整理');
-      setActionStatus(message, { success: !partiallyFailed, error: partiallyFailed });
+      setActionStatus(message, { success: !hasWarning, error: hasWarning });
       resetMainActionLabelLater();
+    } else if (action === UNDO_ORGANIZE_ACTION) {
+      setActionStatus(message, { error: result.partial, success: !result.partial });
     }
 
     if (options.refresh !== false) {
@@ -588,7 +630,7 @@ async function runAction(action, payload = {}, options = {}) {
     const message = error.message || '操作失败';
     setStatus(message);
 
-    if (action === 'organize-tabs') {
+    if (action === ORGANIZE_TABS_ACTION || action === UNDO_ORGANIZE_ACTION) {
       setMainActionLabel('整理当前窗口');
       setActionStatus(message, { error: true });
     }
@@ -1130,7 +1172,7 @@ async function saveGroupThreshold() {
     }
     const groupStatus = result.failedGroupCount > 0
       ? `${result.failedGroupCount} 处分组调整失败` : '已重新梳理当前窗口分组';
-    setStatus(`${savedMessage}，${groupStatus}`);
+    setStatus([savedMessage, groupStatus, result.undoWarning].filter(Boolean).join('，'));
     await loadState({ keepStatus: true, keepMoreToolsFocus: true });
   } catch (error) {
     setStatus(error.message || '保存分组阈值失败');
@@ -1423,6 +1465,7 @@ function renderGroupRuleForm() {
   conditionList.innerHTML = '';
   conditionList.appendChild(renderConditionGroup(draft.conditionTree || createDefaultConditionGroup('and')));
   bindConditionTreeEvents(conditionList);
+  renderRuleMatchPreview();
 }
 
 function renderRuleGroupChoices(targetTitle) {
@@ -1462,6 +1505,122 @@ function updateGroupRuleFormPreview() {
   const previewName = draft.name || draft.targetTitle || '';
   document.getElementById('groupRuleNamePreview').textContent = previewName ? `保存后规则名称：${previewName}` : '未填写时会使用目标分组名。';
   document.getElementById('groupRuleThresholdHelp').textContent = `当前全局：至少 ${state.settings.minTabsPerGroup || 2} 个标签。`;
+  renderRuleMatchPreview();
+}
+
+async function loadRuleMatchPreview() {
+  const editor = state.ruleEditor;
+  const preview = {};
+  editor.preview = preview;
+  renderRuleMatchPreview();
+  try {
+    const windowId = await getPopupWindowId();
+    const [tabs, stored] = await Promise.all([
+      chrome.tabs.query({ windowId }),
+      chrome.storage.local.get([POPUP_STORAGE_KEYS.settings])
+    ]);
+    if (editor.preview !== preview) {
+      return;
+    }
+    const settings = GROUPING.normalizeSettings(stored[POPUP_STORAGE_KEYS.settings]);
+    if (editor.editingRuleId) {
+      const position = settings.groupRules.findIndex((rule) => rule.id === editor.editingRuleId);
+      if (position < 0) {
+        throw new Error('这条规则已被删除，请重新选择规则');
+      }
+      settings.groupRules = settings.groupRules.slice(0, position);
+    }
+    const names = new Map(settings.groupRules.map((rule) => [rule.id, rule.name]));
+    // 草稿顺序之前的归属只随窗口或规则列表变化，输入条件时可以直接复用。
+    preview.pages = tabs.filter((tab) => !tab.pinned).sort((a, b) => a.index - b.index).map((tab) => {
+      const { ruleId } = GROUPING.getResolvedGroupInfoFromNormalizedSettings(tab, settings);
+      return { tab, earlierRule: names.get(ruleId) };
+    });
+  } catch (error) {
+    preview.error = error.message || '读取当前窗口失败，请刷新';
+  }
+  if (editor.preview === preview) {
+    renderRuleMatchPreview();
+  }
+}
+
+function appendRulePreviewList(container, label, pages) {
+  if (!pages.length) {
+    return;
+  }
+  const section = document.createElement('section');
+  const heading = document.createElement('strong');
+  heading.textContent = label;
+  section.appendChild(heading);
+  const makeList = (items) => {
+    const list = document.createElement('ul');
+    for (const { tab, earlierRule } of items) {
+      const row = document.createElement('li');
+      const url = GROUPING.getTabUrl(tab);
+      const title = document.createElement('span');
+      title.textContent = tab.title || '未命名标签';
+      title.title = title.textContent;
+      row.appendChild(title);
+      if (earlierRule) {
+        const reason = document.createElement('span');
+        reason.textContent = `由「${earlierRule}」处理`;
+        row.appendChild(reason);
+      }
+      const address = document.createElement('small');
+      address.textContent = url;
+      address.title = url;
+      row.appendChild(address);
+      list.appendChild(row);
+    }
+    return list;
+  };
+  section.appendChild(makeList(pages.slice(0, RULE_PREVIEW_SAMPLE_LIMIT)));
+  if (pages.length > RULE_PREVIEW_SAMPLE_LIMIT) {
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = `其余 ${pages.length - RULE_PREVIEW_SAMPLE_LIMIT} 页`;
+    details.appendChild(summary);
+    details.addEventListener('toggle', () => {
+      if (details.open && details.childElementCount === 1) {
+        details.appendChild(makeList(pages.slice(RULE_PREVIEW_SAMPLE_LIMIT)));
+      }
+    });
+    section.appendChild(details);
+  }
+  container.appendChild(section);
+}
+
+function renderRuleMatchPreview() {
+  const { draft, preview } = state.ruleEditor;
+  const summary = document.getElementById('ruleMatchSummary');
+  const list = document.getElementById('ruleMatchPages');
+  list.textContent = '';
+  if (!draft.enabled) {
+    summary.textContent = '规则已停用，勾选启用可试算';
+    return;
+  }
+  if (hasEmptyConditionValue(draft.conditionTree)) {
+    summary.textContent = '请补全匹配条件';
+    return;
+  }
+  if (!preview?.pages) {
+    summary.textContent = preview?.error || '正在读取当前窗口';
+    return;
+  }
+  const tree = GROUPING.normalizeConditionTree(draft.conditionTree);
+  const effective = [];
+  const earlier = [];
+  for (const page of preview.pages) {
+    if (GROUPING.doesConditionTreeMatchTab(tree, page.tab)) {
+      (page.earlierRule ? earlier : effective).push(page);
+    }
+  }
+  const total = effective.length + earlier.length;
+  summary.textContent = total
+    ? `符合条件 ${total} 页，本规则生效 ${effective.length} 页，前面的规则先匹配 ${earlier.length} 页`
+    : '当前窗口没有符合条件的页面';
+  appendRulePreviewList(list, '本规则生效', effective);
+  appendRulePreviewList(list, '前面的规则先匹配', earlier);
 }
 
 function openNewGroupRuleForm() {
@@ -1469,6 +1628,7 @@ function openNewGroupRuleForm() {
   state.ruleEditor.visible = true;
   state.ruleEditor.editingRuleId = '';
   state.ruleEditor.draft = createDefaultGroupRuleDraft();
+  loadRuleMatchPreview();
   renderGroupRuleForm();
   renderManagementOverview();
 }
@@ -1477,6 +1637,7 @@ function closeGroupRuleForm() {
   state.ruleEditor.visible = false;
   state.ruleEditor.editingRuleId = '';
   state.ruleEditor.draft = null;
+  state.ruleEditor.preview = null;
   setRuleFormStatus('');
   renderGroupRuleForm();
 }
@@ -1718,6 +1879,7 @@ async function handleGroupRuleAction(action, ruleId) {
       minTabsPerGroup: rule.minTabsPerGroup,
       conditionTree: JSON.parse(JSON.stringify(rule.conditionTree || createDefaultConditionGroup('and')))
     };
+    loadRuleMatchPreview();
     renderGroupRuleForm();
     renderManagementOverview();
     return;
@@ -1788,6 +1950,9 @@ async function refreshGroupRuleViews(settings, message) {
   }
   renderGroupRules();
   renderManagementOverview();
+  if (state.ruleEditor.visible) {
+    loadRuleMatchPreview();
+  }
   invalidateRecentlyClosedTabs({ scrollSelected: Boolean(state.query) });
 }
 
@@ -2442,16 +2607,34 @@ function setRuleFormStatus(text, options = {}) {
 }
 
 function formatActionResult(action, result) {
-  if (action === 'organize-tabs') {
+  if (action === UNDO_ORGANIZE_ACTION) {
+    return result.message;
+  }
+  if (action === ORGANIZE_TABS_ACTION) {
     const changes = [];
-    if (result.movedCount > 0) changes.push(`移动 ${result.movedCount} 个标签`);
-    if (result.groupCount > 0) changes.push(`创建 ${result.groupCount} 个分组`);
-    if (result.updatedGroupCount > 0) changes.push(`更新 ${result.updatedGroupCount} 个分组`);
-    if (result.ungroupedTabCount > 0) changes.push(`取消 ${result.ungroupedTabCount} 个标签的分组`);
+    if (result.movedCount > 0) {
+      changes.push(`移动 ${result.movedCount} 个标签`);
+    }
+    if (result.groupCount > 0) {
+      changes.push(`创建 ${result.groupCount} 个分组`);
+    }
+    if (result.updatedGroupCount > 0) {
+      changes.push(`更新 ${result.updatedGroupCount} 个分组`);
+    }
+    if (result.ungroupedTabCount > 0) {
+      changes.push(`取消 ${result.ungroupedTabCount} 个标签的分组`);
+    }
 
     const failures = [];
-    if (result.failedMoveCount > 0) failures.push(`${result.failedMoveCount} 个标签未能移动`);
-    if (result.failedGroupCount > 0) failures.push(`${result.failedGroupCount} 处分组调整失败`);
+    if (result.undoWarning) {
+      failures.push(result.undoWarning);
+    }
+    if (result.failedMoveCount > 0) {
+      failures.push(`${result.failedMoveCount} 个标签未能移动`);
+    }
+    if (result.failedGroupCount > 0) {
+      failures.push(`${result.failedGroupCount} 处分组调整失败`);
+    }
     if (changes.length === 0 && failures.length === 0) {
       return '已是目标顺序与分组，无需调整';
     }

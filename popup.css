@@ -720,6 +720,60 @@ kbd {
   gap: 8px;
 }
 
+.rule-match-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  min-width: 0;
+}
+
+.rule-match-preview p,
+.rule-match-preview ul {
+  margin: 0;
+}
+
+.rule-match-preview ul {
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+
+.rule-match-preview li {
+  margin-block: 4px;
+}
+
+.rule-match-preview li span,
+.rule-match-preview li small {
+  display: block;
+}
+
+.rule-match-preview li small,
+.rule-match-preview li span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rule-match-preview li small {
+  color: var(--muted);
+}
+
+.rule-match-preview summary {
+  cursor: pointer;
+}
+
+.rule-match-preview section {
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.undo-organize-button {
+  justify-self: start;
+}
+
+.undo-organize-button[hidden] {
+  display: none;
+}
+
 .condition-editor-header {
   display: flex;
   align-items: center;
